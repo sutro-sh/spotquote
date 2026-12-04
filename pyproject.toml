@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotquote"
+version = "0.1.0"
+description = "Python client for spotquote, a performant service for fresh GPU spot prices across multiple clouds."
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/sutro-sh/spotquote"
+Repository = "https://github.com/sutro-sh/spotquote"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["spotquote*"]
+
+[tool.setuptools.package-data]
+spotquote = ["py.typed"]

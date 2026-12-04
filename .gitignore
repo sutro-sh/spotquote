@@ -1,0 +1,10 @@
+/target/
+*.jsonl
+
+# Python package and test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+/.venv/

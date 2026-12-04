@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!deploy/
+!deploy/nebius-token.py
+!deploy/host-bootstrap.py
+!deploy/aws-credentials.py

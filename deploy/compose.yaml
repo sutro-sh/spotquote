@@ -1,0 +1,29 @@
+# Attach the sidecar to catalog-clients and configure http://cloud-catalog:8080.
+# The default bridge supplies outbound HTTPS; no host port is published.
+services:
+  cloud-catalog:
+    image: ${CLOUD_CATALOG_IMAGE:?set a digest-pinned catalog image}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:rw,nosuid,size=128m]
+    volumes:
+      - catalog-data:/var/lib/scc
+      - ${CLOUD_CATALOG_CONFIG_DIR:?set the private catalog configuration directory}:/run/catalog:ro
+    networks: [catalog-clients, catalog-egress]
+    mem_limit: 1g
+    cpus: '1.5'
+    pids_limit: 128
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+networks:
+  catalog-clients:
+    name: ${CLOUD_CATALOG_NETWORK:-sutro-catalog}
+    internal: true
+  catalog-egress: {}
+volumes:
+  catalog-data: {}

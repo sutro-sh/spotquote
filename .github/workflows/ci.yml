@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # Installs the toolchain pinned in rust-toolchain.toml, with clippy and rustfmt.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Run checks
+        run: .github/monorepo-ci.sh
