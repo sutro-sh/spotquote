@@ -76,3 +76,28 @@ Rules that follow:
 - A cloud that completed before the failure stays marked complete. The command
   still exits 2.
 - A known unavailable quote is data, not a cloud failure.
+
+## Releasing
+
+For maintainers. A `vX.Y.Z` tag on this repository publishes the crate to
+crates.io and the Python package to PyPI through trusted publishing, with
+`.github/workflows/release.yml`.
+
+1. In the monorepo, set `version` to `X.Y.Z` in both `Cargo.toml` and
+   `pyproject.toml`, and commit the `Cargo.lock` that the next `cargo build`
+   updates. Merge, then wait for the export to reach `main` here.
+2. Tag the exported commit and create its GitHub release:
+
+   ```bash
+   gh release create vX.Y.Z --repo sutro-sh/spotquote --target <commit> --generate-notes
+   ```
+
+   The workflow fails unless the tag matches both versions.
+3. Approve the `release` environment in the workflow run. Both publish jobs
+   wait for it.
+
+If one registry publishes and the other fails, re-run only the failed job: a
+version cannot be published twice. If the tag does not start a run, start one
+with `gh workflow run release.yml --repo sutro-sh/spotquote --ref vX.Y.Z`. Run
+the workflow from a branch for a dry run that checks and builds both packages
+without publishing.

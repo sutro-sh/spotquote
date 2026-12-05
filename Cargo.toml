@@ -3,7 +3,6 @@ name = "spotquote"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
-publish = false
 description = "Serve spot prices for GPUs from AWS, GCP, Azure, and Nebius, with an emphasis on freshness and performance."
 license = "Apache-2.0"
 repository = "https://github.com/sutro-sh/spotquote"
@@ -11,6 +10,7 @@ homepage = "https://github.com/sutro-sh/spotquote"
 readme = "README.md"
 keywords = ["gpu", "spot", "pricing", "cloud", "scheduler"]
 categories = ["command-line-utilities"]
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "spotquote"
