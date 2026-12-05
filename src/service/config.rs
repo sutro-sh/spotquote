@@ -2,7 +2,8 @@ use super::offering::GcpMachine;
 use crate::{Provider, model::Market, providers};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Deserialize)]
@@ -19,19 +20,18 @@ pub struct Client {
     pub token_file: PathBuf,
     pub scopes: Vec<String>,
 }
+// `remote = "Self"` makes the derived code inherent functions, which the trait
+// impls below call after filling in the provider's timing defaults.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Source {
     pub id: String,
     pub scope: String,
     pub provider: String,
     #[serde(default = "default_types")]
     pub types: Vec<String>,
-    #[serde(default = "refresh")]
     pub refresh_seconds: u64,
-    #[serde(default = "max_age")]
     pub max_age_seconds: u64,
-    #[serde(default = "deadline")]
     pub deadline_seconds: u64,
     #[serde(default)]
     pub regions: Vec<String>,
@@ -47,20 +47,46 @@ pub struct Source {
     #[serde(default, skip_serializing_if = "both_markets")]
     pub market: Market,
 }
+/// The `refresh_seconds`, `max_age_seconds` and `deadline_seconds` of a source
+/// that omits them. Azure's retail API throttles, so Azure gets a longer
+/// deadline and quote lifetime. docs/service.md explains the values.
+fn timing_defaults(provider: &str) -> [(&'static str, u64); 3] {
+    let (max_age, deadline) = if provider == "azure" {
+        (3600, 600)
+    } else {
+        (900, 240)
+    };
+    [
+        ("refresh_seconds", 120),
+        ("max_age_seconds", max_age),
+        ("deadline_seconds", deadline),
+    ]
+}
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut source = Map::<String, Value>::deserialize(deserializer)?;
+        let defaults = timing_defaults(
+            source
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        for (field, value) in defaults {
+            source.entry(field).or_insert(value.into());
+        }
+        Source::deserialize(Value::Object(source)).map_err(serde::de::Error::custom)
+    }
+}
+impl Serialize for Source {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Source::serialize(self, serializer)
+    }
+}
 fn both_markets(market: &Market) -> bool {
     *market == Market::Both
 }
 fn default_types() -> Vec<String> {
     vec!["H100".into(), "A100".into(), "H200".into()]
-}
-fn refresh() -> u64 {
-    120
-}
-fn max_age() -> u64 {
-    300
-}
-fn deadline() -> u64 {
-    240
 }
 fn identifier(s: &str) -> bool {
     !s.is_empty()

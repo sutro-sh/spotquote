@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use axum::{
     body::{Body, to_bytes},
-    http::Request,
+    http::{HeaderMap, Request},
 };
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use spotquote::{
     service::{self, Published, Snapshot, State, config::Config, store::Store},
 };
 use std::{
+    io::Read,
     path::PathBuf,
     sync::{
         Arc,
@@ -717,7 +718,7 @@ async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
         json!({"provider": "azure", "region": "eastus", "zone": zone, "machine_type": machine,
             "gpu_count": 1, "spot": true, "project_id": null, "gcp_price_components": []})
     };
-    for published in [
+    let published = [
         snapshot(
             "aws-x",
             vec![
@@ -740,8 +741,9 @@ async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
             "azure-y",
             vec![offering(azure("dup", None), None, "6.5", 300)],
         ),
-    ] {
-        install(&state, published).await;
+    ];
+    for snapshot in &published {
+        install(&state, snapshot.clone()).await;
     }
     let cases = [
         (aws(Some("us-east-2a"), true), Ok(("aws-x", "1.0"))),
@@ -770,21 +772,60 @@ async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
     )
     .await;
     assert_eq!(status, 200);
-    for ((key, expected), result) in cases.iter().zip(response["results"].as_array().unwrap()) {
-        assert_eq!(&result["request"], key);
-        match expected {
+    // Whole results, as clients parse them: a quote is the stored offering with
+    // the requested key, and an unavailable result has no snapshot ID.
+    let results: Vec<Value> = cases
+        .iter()
+        .map(|(key, expected)| match expected {
             Ok((source, price)) => {
-                assert_eq!(result["quote"]["key"], *key, "{key}");
-                assert_eq!(result["quote"]["usd_per_hour"], *price, "{key}");
-                assert_eq!(result["snapshot_id"], format!("{source}-generation"));
-                assert!(result["unavailable_reason"].is_null());
+                let stored = published
+                    .iter()
+                    .find(|s| s.source == *source)
+                    .and_then(|s| {
+                        s.data
+                            .offerings
+                            .iter()
+                            .find(|o| o.usd_per_hour.to_string() == *price)
+                    })
+                    .unwrap();
+                let mut quote = serde_json::to_value(stored).unwrap();
+                quote["key"] = key.clone();
+                json!({"request": key, "quote": quote,
+                    "snapshot_id": format!("{source}-generation"), "unavailable_reason": null})
             }
-            Err(reason) => {
-                assert!(result["quote"].is_null(), "{key}");
-                assert_eq!(result["unavailable_reason"], *reason, "{key}");
-            }
-        }
-    }
+            Err(reason) => json!({"request": key, "quote": null, "unavailable_reason": reason}),
+        })
+        .collect();
+    assert_eq!(
+        response,
+        json!({"currency": "USD", "unit": "vm_hour", "results": results})
+    );
+
+    let mut sources: Vec<_> = published.iter().collect();
+    sources.sort_by(|a, b| a.source.cmp(&b.source));
+    let now = Utc::now();
+    let items: Vec<Value> = sources
+        .iter()
+        .flat_map(|s| {
+            s.data.offerings.iter().map(
+                move |o| json!({"offering": o, "snapshot_id": s.id, "fresh": o.expires_at > now}),
+            )
+        })
+        .collect();
+    let snapshots: Vec<_> = sources.iter().map(|s| &s.id).collect();
+    assert_eq!(
+        request(
+            &state,
+            "/v1/offerings?scope=tenant-a&include_stale=true",
+            None
+        )
+        .await,
+        (
+            200,
+            json!({"currency": "USD", "unit": "vm_hour", "snapshots": snapshots,
+                "total": items.len(), "items": items})
+        )
+    );
 }
 
 #[tokio::test]
@@ -876,15 +917,17 @@ fn spot_and_on_demand_can_be_separate_sources_with_their_own_cadence() {
         assert_eq!(data.offerings[0].usd_per_hour.to_string(), price);
     }
     // Omitting the market means both: existing sources keep their identity and
-    // published generations.
+    // published generations, as do sources that set every timing field.
     let source = |market: Option<&str>| {
-        let mut value = json!({"id": "a", "scope": "s", "provider": "azure"});
+        let mut value = json!({"id": "a", "scope": "s", "provider": "azure",
+            "refresh_seconds": 120, "max_age_seconds": 300, "deadline_seconds": 240});
         if let Some(market) = market {
             value["market"] = json!(market);
         }
-        serde_json::from_value::<service::config::Source>(value).unwrap()
+        parse_config(json!([value])).sources.remove(0)
     };
-    // The fingerprint a source without `market` had before the setting existed.
+    // The fingerprint this source had before `market` and per-provider timing
+    // defaults existed.
     assert_eq!(
         source(None).fingerprint(),
         "219ec3ddcc0dd5efdd9c7b1d81cd7718864e32632c99637312f8329ed649179d"
@@ -913,10 +956,127 @@ fn successful_collections_keep_a_steady_cadence_from_their_start() {
         source.next_refresh(started, finished, 1),
         finished + chrono::Duration::seconds(240)
     );
-    // At the defaults (120 s refresh, 240 s deadline) only quotes living 480 s
+    // With a 120 s refresh and a 240 s deadline, only quotes living 480 s
     // outlast every gap; 300 s quotes lapse once collection exceeds 150 s, so
     // `serve` warns. A slow cadence dominates instead.
+    source.deadline_seconds = 240;
     assert_eq!(source.lapse_free_max_age(), 480);
     source.refresh_seconds = 1800;
     assert_eq!(source.lapse_free_max_age(), 1980 + 240);
+}
+
+fn parse_config(sources: Value) -> Config {
+    serde_json::from_value(json!({
+        "listen": "127.0.0.1:0",
+        "database": "unused",
+        "clients": [{"token_file": "unused", "scopes": ["s"]}],
+        "sources": sources
+    }))
+    .unwrap()
+}
+
+#[test]
+fn default_timings_keep_quotes_fresh_through_slow_and_failed_collections() {
+    let defaults = parse_config(json!([
+        {"id": "aws", "scope": "s", "provider": "aws", "regions": ["us-east-2"]},
+        {"id": "azure", "scope": "s", "provider": "azure"},
+        {"id": "gcp", "scope": "s", "provider": "gcp"},
+        {"id": "nebius", "scope": "s", "provider": "nebius", "projects": ["p"]}
+    ]));
+    defaults.validate().unwrap();
+    let jittered = |seconds: u64| seconds + seconds / 10;
+    for source in &defaults.sources {
+        // `serve` warns about none of them.
+        assert!(
+            source.max_age_seconds >= source.lapse_free_max_age(),
+            "{}",
+            source.id
+        );
+        // Quotes outlast a collection that fails at its deadline followed by a
+        // retry that runs to its deadline too.
+        let failed_and_retried = jittered(source.refresh_seconds)
+            + source.deadline_seconds
+            + jittered(source.refresh_interval(1))
+            + source.deadline_seconds;
+        assert!(
+            failed_and_retried <= source.max_age_seconds,
+            "{}",
+            source.id
+        );
+    }
+    // An Azure collection that the retail API throttled took 226 s.
+    assert!(defaults.sources[1].deadline_seconds >= 2 * 226);
+    // Sources that set only a longer lifetime or a slower cadence still start
+    // without a warning.
+    let partial = parse_config(json!([
+        {"id": "aws", "scope": "s", "provider": "aws", "regions": ["us-east-2"],
+            "market": "spot", "max_age_seconds": 3600},
+        {"id": "aws-on-demand", "scope": "s", "provider": "aws", "regions": ["us-east-2"],
+            "market": "on_demand", "refresh_seconds": 1800, "max_age_seconds": 3600},
+        {"id": "azure", "scope": "s", "provider": "azure", "max_age_seconds": 3600}
+    ]));
+    partial.validate().unwrap();
+    for source in &partial.sources {
+        assert!(
+            source.max_age_seconds >= source.lapse_free_max_age(),
+            "{}",
+            source.id
+        );
+    }
+}
+
+async fn post_quotes(state: &State, body: Value, encoding: Option<&str>) -> (HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/v1/quotes")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json");
+    if let Some(encoding) = encoding {
+        builder = builder.header("accept-encoding", encoding);
+    }
+    let response = service::router(state.clone())
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    (headers, body.to_vec())
+}
+
+#[tokio::test]
+async fn rankings_are_gzipped_only_for_clients_that_accept_it() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.config).await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    service::refresh(&state, &fixture.config.sources[0], provider(&calls, false))
+        .await
+        .unwrap();
+    let key = quote_body("tenant-a")["offerings"][0].clone();
+    let ranking =
+        |count: usize| json!({"scope": "tenant-a", "offerings": vec![key.clone(); count]});
+
+    let (headers, plain) = post_quotes(&state, ranking(100), None).await;
+    assert!(headers.get("content-encoding").is_none());
+    let plain: Value = serde_json::from_slice(&plain).unwrap();
+    assert!(!plain["results"][99]["quote"].is_null());
+
+    let (headers, gzipped) = post_quotes(&state, ranking(100), Some("gzip, deflate")).await;
+    assert_eq!(headers["content-encoding"], "gzip");
+    let mut decoded = vec![];
+    flate2::read::GzDecoder::new(gzipped.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert!(gzipped.len() * 10 < decoded.len());
+    assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), plain);
+
+    // A single-key lookup is too small to be worth compressing.
+    let (headers, single) = post_quotes(&state, ranking(1), Some("gzip")).await;
+    assert!(headers.get("content-encoding").is_none());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&single).unwrap()["results"][0],
+        plain["results"][0]
+    );
 }

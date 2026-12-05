@@ -1,4 +1,7 @@
-use super::{Published, State, offering::Key};
+use super::{
+    Published, State,
+    offering::{Key, Offering},
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State as AxumState},
@@ -6,14 +9,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
 };
+use tower_http::compression::{CompressionLayer, CompressionLevel, predicate::SizeAbove};
 
 type ApiResult = Result<Json<Value>, StatusCode>;
 fn authorize(state: &State, headers: &HeaderMap, scope: &str) -> Result<(), StatusCode> {
@@ -42,8 +47,19 @@ pub fn router(state: State) -> Router {
         .route("/v1/offerings", get(offerings))
         .route("/v1/quotes", post(quotes))
         .layer(DefaultBodyLimit::max(QUOTE_BODY_LIMIT))
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Precise(COMPRESSION_LEVEL))
+                .compress_when(SizeAbove::new(COMPRESS_ABOVE_BYTES)),
+        )
         .with_state(state)
 }
+/// Responses over 4 KiB are gzipped for clients that accept it. Level 1
+/// shrinks a 5,000-key ranking elevenfold for about a fifth more CPU than
+/// serializing it. Higher levels cost more CPU than they save in bandwidth on a
+/// small instance. Single-key lookups are sent as they are.
+const COMPRESSION_LEVEL: i32 = 1;
+const COMPRESS_ABOVE_BYTES: u16 = 4096;
 /// One request can price a 5,000-candidate ranking, the same as one page of
 /// `/v1/offerings`.
 const MAX_QUOTE_KEYS: usize = 5000;
@@ -123,11 +139,27 @@ struct Filter {
     offset: usize,
     limit: Option<usize>,
 }
+// Responses serialize straight from the published snapshots, which they borrow,
+// so a large page or ranking never copies offerings into a JSON tree.
+#[derive(Serialize)]
+struct Offerings<'a> {
+    currency: &'static str,
+    unit: &'static str,
+    snapshots: Vec<&'a str>,
+    total: usize,
+    items: Vec<Item<'a>>,
+}
+#[derive(Serialize)]
+struct Item<'a> {
+    offering: &'a Offering,
+    snapshot_id: &'a str,
+    fresh: bool,
+}
 async fn offerings(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     Query(query): Query<Filter>,
-) -> ApiResult {
+) -> Result<Response, StatusCode> {
     authorize(&state, &headers, &query.scope)?;
     let limit = query.limit.unwrap_or(500);
     if limit == 0 || limit > 5000 {
@@ -143,7 +175,7 @@ async fn offerings(
         .map(|p| &p.snapshot)
         .filter(|s| s.scope == query.scope)
     {
-        generations.push(&snapshot.id);
+        generations.push(snapshot.id.as_str());
         for offering in &snapshot.data.offerings {
             let key = &offering.key;
             if query.provider.as_ref().is_some_and(|v| v != &key.provider)
@@ -162,18 +194,23 @@ async fn offerings(
                 continue;
             }
             if total >= query.offset && rows.len() < limit {
-                rows.push(json!({"offering":offering,"snapshot_id":snapshot.id,"fresh":fresh}));
+                rows.push(Item {
+                    offering,
+                    snapshot_id: &snapshot.id,
+                    fresh,
+                });
             }
             total += 1;
         }
     }
-    Ok(Json(json!({
-        "currency": "USD",
-        "unit": "vm_hour",
-        "snapshots": generations,
-        "total": total,
-        "items": rows
-    })))
+    Ok(Json(Offerings {
+        currency: "USD",
+        unit: "vm_hour",
+        snapshots: generations,
+        total,
+        items: rows,
+    })
+    .into_response())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,11 +218,66 @@ struct QuoteRequest {
     scope: String,
     offerings: Vec<Key>,
 }
+#[derive(Serialize)]
+struct Quotes<'a> {
+    currency: &'static str,
+    unit: &'static str,
+    results: Vec<QuoteResult<'a>>,
+}
+#[derive(Serialize)]
+struct QuoteResult<'a> {
+    request: &'a Key,
+    quote: Option<Quote<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<&'a str>,
+    unavailable_reason: Option<&'static str>,
+}
+/// An offering as quoted: its key is the requested one, which can name the
+/// zone or project differently from the stored key.
+#[derive(Serialize)]
+struct Quote<'a> {
+    key: &'a Key,
+    gpu_model: &'a str,
+    zone_id: &'a Option<String>,
+    usd_per_hour: &'a Decimal,
+    observed_at: &'a DateTime<Utc>,
+    expires_at: &'a DateTime<Utc>,
+    source: &'a str,
+    included: &'a [String],
+    excluded: &'a [String],
+}
+impl<'a> Quote<'a> {
+    fn new(key: &'a Key, offering: &'a Offering) -> Self {
+        // Exhaustive, so a new offering field cannot be left out of quotes.
+        let Offering {
+            key: _,
+            gpu_model,
+            zone_id,
+            usd_per_hour,
+            observed_at,
+            expires_at,
+            source,
+            included,
+            excluded,
+        } = offering;
+        Self {
+            key,
+            gpu_model,
+            zone_id,
+            usd_per_hour,
+            observed_at,
+            expires_at,
+            source,
+            included,
+            excluded,
+        }
+    }
+}
 async fn quotes(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     Json(request): Json<QuoteRequest>,
-) -> ApiResult {
+) -> Result<Response, StatusCode> {
     authorize(&state, &headers, &request.scope)?;
     if request.offerings.is_empty() || request.offerings.len() > MAX_QUOTE_KEYS {
         return Err(StatusCode::BAD_REQUEST);
@@ -196,40 +288,44 @@ async fn quotes(
         .filter(|p| p.snapshot.scope == request.scope)
         .collect();
     let now = Utc::now();
-    let results: Vec<_> = request
+    let results = request
         .offerings
         .iter()
         .map(|key| {
-            let matches: Vec<_> = snapshots
-                .iter()
-                .flat_map(|p| {
-                    p.candidates(key)
-                        .filter(|o| o.matches(key))
-                        .map(move |o| (&p.snapshot, o))
-                })
-                .collect();
-            match matches.as_slice() {
-                [(snapshot, offering)]
+            let mut matches = snapshots.iter().flat_map(|p| {
+                p.candidates(key)
+                    .filter(|o| o.matches(key))
+                    .map(move |o| (&p.snapshot, o))
+            });
+            let unavailable = |reason| QuoteResult {
+                request: key,
+                quote: None,
+                snapshot_id: None,
+                unavailable_reason: Some(reason),
+            };
+            match (matches.next(), matches.next()) {
+                (Some((snapshot, offering)), None)
                     if offering.observed_at <= now && offering.expires_at > now =>
                 {
-                    let mut quote = (*offering).clone();
-                    quote.key = key.clone();
-                    json!({
-                        "request": key,
-                        "quote": quote,
-                        "snapshot_id": snapshot.id,
-                        "unavailable_reason": null
-                    })
+                    QuoteResult {
+                        request: key,
+                        quote: Some(Quote::new(key, offering)),
+                        snapshot_id: Some(&snapshot.id),
+                        unavailable_reason: None,
+                    }
                 }
-                [(_, _)] => json!({"request":key,"quote":null,"unavailable_reason":"stale"}),
-                [] => json!({"request":key,"quote":null,"unavailable_reason":"not_found"}),
-                _ => json!({"request":key,"quote":null,"unavailable_reason":"ambiguous"}),
+                (Some(_), None) => unavailable("stale"),
+                (None, _) => unavailable("not_found"),
+                (Some(_), Some(_)) => unavailable("ambiguous"),
             }
         })
         .collect();
-    Ok(Json(
-        json!({"currency":"USD","unit":"vm_hour","results":results}),
-    ))
+    Ok(Json(Quotes {
+        currency: "USD",
+        unit: "vm_hour",
+        results,
+    })
+    .into_response())
 }
 async fn metrics(
     AxumState(state): AxumState<State>,

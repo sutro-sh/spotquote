@@ -41,16 +41,19 @@ pub struct Published {
     pub snapshot: Snapshot,
     index: HashMap<ExactKey, Vec<usize>>,
 }
-/// The key fields `Offering::matches` always compares exactly.
-type ExactKey = (String, String, String, u32, bool);
+/// A hash of the key fields `Offering::matches` always compares exactly. It
+/// borrows them, so a lookup allocates nothing; a collision only adds a
+/// candidate that `matches` rejects.
+type ExactKey = u64;
 fn exact(key: &Key) -> ExactKey {
-    (
-        key.provider.clone(),
-        key.region.clone(),
-        key.machine_type.clone(),
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one((
+        &key.provider,
+        &key.region,
+        &key.machine_type,
         key.gpu_count,
         key.spot,
-    )
+    ))
 }
 impl Published {
     pub fn new(snapshot: Snapshot) -> Self {

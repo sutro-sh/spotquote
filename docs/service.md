@@ -52,12 +52,12 @@ See [rate-limits.md](rate-limits.md) for the published quotas and retry rules.
 
 Defaults, all configurable per source:
 
-| Setting | Default |
-| --- | --- |
-| Refresh interval (`refresh_seconds`) | 120 seconds |
-| Quote lifetime (`max_age_seconds`) | 300 seconds |
-| Collection deadline (`deadline_seconds`) | 240 seconds |
-| Markets (`market`) | `both` |
+| Setting | AWS, GCP and Nebius | Azure |
+| --- | --- | --- |
+| Refresh interval (`refresh_seconds`) | 120 seconds | 120 seconds |
+| Quote lifetime (`max_age_seconds`) | 900 seconds | 3,600 seconds |
+| Collection deadline (`deadline_seconds`) | 240 seconds | 600 seconds |
+| Markets (`market`) | `both` | `both` |
 
 After a successful collection, the next one starts a refresh interval after
 that collection *started*, plus up to 10% jitter. If a collection runs longer
@@ -73,10 +73,20 @@ max_age_seconds >= max(refresh_seconds + 10% jitter, collection time) + collecti
 
 At startup and in `check-config`, the service warns about each source whose
 `max_age_seconds` is shorter than that bound with `deadline_seconds` as the
-collection time. The defaults get this warning: 300-second quotes cover any
-collection of up to 150 seconds, not one that runs until its 240-second
-deadline. Raise `max_age_seconds`, or measure your collection time and keep it
-well under 150 seconds.
+collection time. The defaults never get this warning. We chose them from
+collections that covered every supported GPU type:
+
+- AWS, GCP and Nebius collections took 5 to 29 seconds. A 240-second deadline
+  leaves a wide margin. 900-second quotes outlast the 480-second bound, and
+  also a collection that fails at its deadline followed by a retry that runs to
+  its deadline, 876 seconds in all.
+- 14 of 15 Azure collections took 8 to 53 seconds. The retail API throttled the
+  other one three times, and it took 226 seconds. Azure's 600-second deadline
+  covers that, and its hour-long quotes outlast two failed collections in a
+  row. Every Azure spot price we saw took effect on the first of a month.
+
+A source that relies on a default gets a new identity when that default
+changes. After such an upgrade, it serves quotes again once it has collected.
 
 While a source fails, the service keeps serving its last good quotes, with their
 original `observed_at`, until they expire.
@@ -245,6 +255,9 @@ Authenticated endpoints require `Authorization: Bearer <token>` and a `scope`
 the token may read. Plain HTTP is meant only for a private VPC or container
 network. Put a TLS terminator in front when serving across a different trust
 boundary.
+
+Responses over 4 KiB are gzipped for clients that send `Accept-Encoding: gzip`.
+A 5,000-key quote response shrinks about tenfold.
 
 | Endpoint | Purpose |
 | --- | --- |

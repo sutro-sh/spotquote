@@ -2101,6 +2101,7 @@ dependencies = [
  "chrono",
  "clap",
  "csv-async",
+ "flate2",
  "fs2",
  "futures",
  "gcp_auth",
@@ -2116,6 +2117,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+ "tower-http",
  "uuid",
  "wiremock",
 ]

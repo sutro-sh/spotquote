@@ -105,7 +105,7 @@ modifies resources.
 authenticated HTTP API. A lookup never calls a cloud. It reads an in-memory,
 indexed snapshot, so a cloud that is slow, throttling or down does not hold up
 placement. That cloud's last quotes keep serving until they expire, by default
-five minutes after their collection started.
+15 minutes after their collection started, or an hour for Azure.
 
 Every quote carries `observed_at` and `expires_at`. `POST /v1/quotes` never
 returns an expired price; it reports the key as `stale`. `/readyz` says whether

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 publish = false
-description = "A performant service for fresh GPU spot prices across multiple clouds."
+description = "Serve spot prices for GPUs from AWS, GCP, Azure, and Nebius, with an emphasis on freshness and performance."
 license = "Apache-2.0"
 repository = "https://github.com/sutro-sh/spotquote"
 homepage = "https://github.com/sutro-sh/spotquote"
@@ -39,9 +39,11 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+flate2 = "1"
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 
