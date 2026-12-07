@@ -47,16 +47,19 @@ Output:
   The summary on stderr counts these, and names GCP GPU machines it can't price
   (see [Not priced](#not-priced)).
 
-Availability:
+Inventory:
 
 - A row appears only where the cloud says it sells that machine in that region.
   spotquote checks GCP's machine types per zone, Azure's VM sizes per region and
   AWS's instance type offerings. Nebius quotes only what each project's region
   offers.
-- If your account can't see a region's list, the row stays, with
-  `availability_confirmed: false` (AVAILABILITY in the table). This happens for
-  AWS regions you haven't enabled, Azure government and restricted-access
-  regions, and GCP regions your project can't see.
+- `inventory_seen` (INVENTORY in the table) is true when spotquote saw the
+  cloud's list of machines it sells in that region and the machine was on it,
+  and false when it couldn't read that list (machines the list excludes are
+  dropped, so false never means "not sold there").
+- Your account can't read the list for AWS regions you haven't enabled, Azure
+  government and restricted-access regions, and GCP regions your project can't
+  see.
 - Your account's own limits don't hide rows: a VM size Azure blocks for your
   subscription still appears. Quotas and free capacity aren't checked.
 
@@ -94,7 +97,7 @@ Machines it prices:
   name. Today that is H100, H200, B200, B300, L40S and RTX PRO 6000
   (`gpu-rtx6000`).
 - A machine appears only where its cloud publishes a price and, where it can be
-  checked, offers it (see Availability above). A model with no machines on a
+  checked, offers it (see Inventory above). A model with no machines on a
   cloud gives no rows there.
 - A100 covers the 40 GB and 80 GB GPUs. H100 includes Azure's H100 NVL
   (`NC*_H100_v5`) and GCP's A3 Mega.

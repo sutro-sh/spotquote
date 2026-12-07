@@ -29,7 +29,7 @@ const FIELDS: [&str; 14] = [
     "spot",
     "usd_per_hour",
     "usd_per_gpu_hour",
-    "availability_confirmed",
+    "inventory_seen",
     "observed_at",
     "excludes",
 ];
@@ -70,10 +70,11 @@ pub struct Row {
     pub spot: bool,
     pub usd_per_hour: Decimal,
     pub usd_per_gpu_hour: Decimal,
-    /// The cloud's inventory lists this machine in this region. False when the
-    /// caller's account cannot read that region's inventory, such as an AWS region
-    /// it has not enabled; the cloud may not offer the machine there.
-    pub availability_confirmed: bool,
+    /// spotquote saw the cloud's list of machines it sells in this region, and
+    /// this machine was on it. False when the caller's account cannot read that
+    /// list, such as for an AWS region it has not enabled. Machines the list
+    /// excludes are dropped, so false never means the cloud doesn't sell it there.
+    pub inventory_seen: bool,
     pub observed_at: DateTime<Utc>,
     pub excludes: Vec<String>,
 }
@@ -89,7 +90,7 @@ pub struct Prices {
 
 /// Where a cloud's inventory, as the caller's account sees it, lists each machine.
 #[derive(Default)]
-struct Inventory {
+pub(crate) struct Inventory {
     /// Regions whose inventory the account could read, lowercase.
     visible: HashSet<String>,
     /// Lowercase (machine, region) pairs the inventory lists.
@@ -97,8 +98,8 @@ struct Inventory {
 }
 impl Inventory {
     /// `None` when the inventory shows the region without the machine: the cloud
-    /// does not offer it there. Otherwise whether the inventory confirmed it.
-    fn availability(&self, machine: &str, region: &str) -> Option<bool> {
+    /// does not offer it there. Otherwise whether the inventory was seen to list it.
+    pub(crate) fn seen(&self, machine: &str, region: &str) -> Option<bool> {
         let key = (machine.to_ascii_lowercase(), region.to_ascii_lowercase());
         if self.offered.contains(&key) {
             Some(true)
@@ -111,9 +112,9 @@ impl Inventory {
 }
 
 /// `None` for Nebius, which quotes only the platforms each project's region lists.
-fn inventory(cloud: &str, events: &[Event]) -> Result<Option<Inventory>> {
+/// Without inventory pages, no region is visible.
+pub(crate) fn inventory(cloud: &str, events: &[Event]) -> Result<Option<Inventory>> {
     let mut inventory = Inventory::default();
-    let mut pages = 0;
     for e in events {
         match (cloud, e.kind.as_str()) {
             ("gcp", "machine_type_page") => {
@@ -168,16 +169,159 @@ fn inventory(cloud: &str, events: &[Event]) -> Result<Option<Inventory>> {
             }
             _ => continue,
         }
-        pages += 1;
     }
-    match cloud {
-        "nebius" => Ok(None),
-        // These runs always list an inventory; a missing one is a bug, not "unconfirmed".
-        "gcp" | "azure" if pages == 0 => {
-            anyhow::bail!("the {cloud} run has no machine inventory")
+    Ok((cloud != "nebius").then_some(inventory))
+}
+
+/// A GCP GPU machine type priced in one region and market.
+pub(crate) struct GcpOffer<'a> {
+    pub(crate) machine_type: &'a str,
+    pub(crate) gpu_model: gpu::GpuType,
+    pub(crate) gpu_count: u32,
+    pub(crate) region: &'a str,
+    pub(crate) spot: bool,
+    pub(crate) usd_per_hour: Decimal,
+    pub(crate) inventory_seen: bool,
+    /// The region's zones whose inventory lists the machine; none when the
+    /// project can't see the region.
+    pub(crate) zones: BTreeSet<&'a str>,
+}
+
+/// Prices every GPU machine type GCP's inventory lists, in each region with a
+/// standard rate for its GPU, from the same CPU, RAM, GPU and bundled Local SSD
+/// rates as the SkyPilot export. `regions` narrows the regions; empty means all.
+/// `excluded` counts what can't be priced, by reason.
+pub(crate) fn gcp_offers<'a>(
+    events: &'a [Event],
+    selectors: &[GpuSelector],
+    spot: Option<bool>,
+    regions: &[String],
+    excluded: &mut BTreeMap<String, usize>,
+) -> Result<Vec<GcpOffer<'a>>> {
+    let inventory = inventory("gcp", events)?.unwrap_or_default();
+    // The inventory lists each machine type once per zone.
+    let mut machines = BTreeMap::new();
+    let mut zones: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.kind == "machine_type_page") {
+        for (scope, listing) in e.data["items"].as_object().into_iter().flatten() {
+            for machine in listing["machineTypes"].as_array().into_iter().flatten() {
+                let name = normalize::text(machine, "name");
+                machines.entry(name).or_insert(machine);
+                if let Some(zone) = scope.strip_prefix("zones/")
+                    && let Some((region, _)) = zone.rsplit_once('-')
+                {
+                    zones.entry((name, region)).or_default().insert(zone);
+                }
+            }
         }
-        _ => Ok(Some(inventory)),
     }
+    let mut offers = Vec::new();
+    for (name, machine) in machines {
+        let accelerators = machine["accelerators"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let Some(kind) = accelerators
+            .first()
+            .map(|a| normalize::text(a, "guestAcceleratorType"))
+        else {
+            continue;
+        };
+        // TPU machine types list their TPUs as accelerators.
+        if kind.starts_with("ct") || kind.starts_with("tpu") {
+            continue;
+        }
+        let model = gpu::gcp_accelerator(kind);
+        let count = accelerators[0]["guestAcceleratorCount"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        if model.is_some_and(|m| !gpu::matches_selection(selectors, m.name(), count)) {
+            continue;
+        }
+        let capacity_blocks_only =
+            normalize::GCP_CAPACITY_BLOCKS_ONLY.contains(&name.split('-').next().unwrap_or(""));
+        // Machines with a fraction of a GPU are out of scope, as on AWS and
+        // Azure. G4 lists its 1/8, 1/4 and 1/2 GPU machines as one GPU;
+        // only the description tells them apart.
+        if normalize::text(machine, "description")
+            .split_whitespace()
+            .any(|word| {
+                word.split_once('/')
+                    .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+            })
+        {
+            continue;
+        }
+        let Some((family, model)) = GcpFamily::of(name)
+            .zip(model)
+            .filter(|_| accelerators.len() == 1 && count > 0 && !capacity_blocks_only)
+        else {
+            let reason = if capacity_blocks_only {
+                "capacity_blocks_only"
+            } else {
+                "no_price_rule"
+            };
+            let family: Vec<_> = name.split('-').take(2).collect();
+            *excluded
+                .entry(format!("{reason} {}", family.join("-")))
+                .or_insert(0) += 1;
+            continue;
+        };
+        let spec = GcpMachine {
+            name,
+            cpus: machine["guestCpus"]
+                .as_u64()
+                .with_context(|| format!("GCP machine type {name} lists no vCPUs"))?
+                .into(),
+            memory_gib: Decimal::from(
+                machine["memoryMb"]
+                    .as_u64()
+                    .with_context(|| format!("GCP machine type {name} lists no memory"))?,
+            ) / Decimal::from(1024),
+            gpus: count,
+            local_ssd_partitions: machine["bundledLocalSsds"]["partitionCount"]
+                .as_u64()
+                .map_or(0, |n| n as u32),
+        };
+        for market in [true, false] {
+            if spot.is_some_and(|s| s != market) || !family.sells(market, count) {
+                continue;
+            }
+            // Only regions with a standard rate for this GPU in this market;
+            // others are not missing prices.
+            let priced: BTreeSet<&str> = events
+                .iter()
+                .filter(|e| e.kind == "sku_page")
+                .flat_map(|e| e.data["skus"].as_array().into_iter().flatten())
+                .filter(|sku| family.gpu_sku(sku, market))
+                .flat_map(|sku| sku["serviceRegions"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .filter(|r| regions.is_empty() || regions.iter().any(|wanted| wanted == r))
+                .collect();
+            for region in priced {
+                let Some(seen) = inventory.seen(name, region) else {
+                    continue;
+                };
+                let Some(price) = gcp_machine_price(events, &spec, region, market) else {
+                    *excluded
+                        .entry("missing_or_ambiguous_price".into())
+                        .or_insert(0) += 1;
+                    continue;
+                };
+                offers.push(GcpOffer {
+                    machine_type: name,
+                    gpu_model: model,
+                    gpu_count: count,
+                    region,
+                    spot: market,
+                    usd_per_hour: price,
+                    inventory_seen: seen,
+                    zones: zones.get(&(name, region)).cloned().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(offers)
 }
 
 pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<Prices> {
@@ -211,144 +355,45 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
             && !cloud_events.iter().any(|e| {
                 e.kind == "retail_page" && e.data["Items"].as_array().is_some_and(|i| !i.is_empty())
             });
-        let inventory = if no_azure_prices {
-            None
-        } else {
-            inventory(cloud, &cloud_events)?
-        };
-        let availability = |machine: &str, region: &str| match &inventory {
-            Some(inventory) => inventory.availability(machine, region),
-            None => Some(true),
-        };
+        // These runs always list an inventory; a missing one is a bug, not "unseen".
+        ensure!(
+            no_azure_prices
+                || !matches!(cloud, "gcp" | "azure")
+                || cloud_events.iter().any(|e| {
+                    matches!(e.kind.as_str(), "machine_type_page" | "resource_sku_page")
+                }),
+            "the {cloud} run has no machine inventory"
+        );
         if cloud == "gcp" {
-            // The inventory lists each machine type once per zone.
-            let mut machines = BTreeMap::new();
-            for e in cloud_events
-                .iter()
-                .filter(|e| e.kind == "machine_type_page")
-            {
-                for (_, listing) in e.data["items"].as_object().into_iter().flatten() {
-                    for machine in listing["machineTypes"].as_array().into_iter().flatten() {
-                        machines
-                            .entry(normalize::text(machine, "name"))
-                            .or_insert(machine);
-                    }
-                }
-            }
-            for (name, machine) in machines {
-                let accelerators = machine["accelerators"]
-                    .as_array()
-                    .map_or(&[][..], Vec::as_slice);
-                let Some(kind) = accelerators
-                    .first()
-                    .map(|a| normalize::text(a, "guestAcceleratorType"))
-                else {
-                    continue;
-                };
-                // TPU machine types list their TPUs as accelerators.
-                if kind.starts_with("ct") || kind.starts_with("tpu") {
-                    continue;
-                }
-                let model = gpu::gcp_accelerator(kind);
-                let count = accelerators[0]["guestAcceleratorCount"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(0);
-                if model.is_some_and(|m| !gpu::matches_selection(&query.selectors, m.name(), count))
-                {
-                    continue;
-                }
-                let capacity_blocks_only = normalize::GCP_CAPACITY_BLOCKS_ONLY
-                    .contains(&name.split('-').next().unwrap_or(""));
-                // Machines with a fraction of a GPU are out of scope, as on AWS and
-                // Azure. G4 lists its 1/8, 1/4 and 1/2 GPU machines as one GPU;
-                // only the description tells them apart.
-                if normalize::text(machine, "description")
-                    .split_whitespace()
-                    .any(|word| {
-                        word.split_once('/').is_some_and(|(a, b)| {
-                            a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()
-                        })
-                    })
-                {
-                    continue;
-                }
-                let Some((family, model)) = GcpFamily::of(name)
-                    .zip(model)
-                    .filter(|_| accelerators.len() == 1 && count > 0 && !capacity_blocks_only)
-                else {
-                    let reason = if capacity_blocks_only {
-                        "capacity_blocks_only"
-                    } else {
-                        "no_price_rule"
-                    };
-                    let family: Vec<_> = name.split('-').take(2).collect();
-                    *excluded
-                        .entry(format!("gcp {reason} {}", family.join("-")))
-                        .or_insert(0) += 1;
-                    continue;
-                };
-                let spec = GcpMachine {
-                    name,
-                    cpus: machine["guestCpus"]
-                        .as_u64()
-                        .with_context(|| format!("GCP machine type {name} lists no vCPUs"))?
+            let mut reasons = BTreeMap::new();
+            for offer in gcp_offers(
+                &cloud_events,
+                &query.selectors,
+                query.spot,
+                &[],
+                &mut reasons,
+            )? {
+                rows.push(Row {
+                    provider: "gcp".into(),
+                    region: offer.region.into(),
+                    zone: None,
+                    zone_id: None,
+                    project_id: None,
+                    machine_type: offer.machine_type.into(),
+                    gpu_model: offer.gpu_model.name().into(),
+                    gpu_count: offer.gpu_count,
+                    spot: offer.spot,
+                    usd_per_hour: offer.usd_per_hour,
+                    usd_per_gpu_hour: offer.usd_per_hour / Decimal::from(offer.gpu_count),
+                    inventory_seen: offer.inventory_seen,
+                    observed_at: started,
+                    excludes: ["additional_disks", "network", "ip_addresses"]
+                        .map(String::from)
                         .into(),
-                    memory_gib: Decimal::from(
-                        machine["memoryMb"]
-                            .as_u64()
-                            .with_context(|| format!("GCP machine type {name} lists no memory"))?,
-                    ) / Decimal::from(1024),
-                    gpus: count,
-                    local_ssd_partitions: machine["bundledLocalSsds"]["partitionCount"]
-                        .as_u64()
-                        .map_or(0, |n| n as u32),
-                };
-                for spot in [true, false] {
-                    if query.spot.is_some_and(|s| s != spot) || !family.sells(spot, count) {
-                        continue;
-                    }
-                    // Only regions with a standard rate for this GPU in this market;
-                    // others are not missing prices.
-                    let regions: BTreeSet<&str> = cloud_events
-                        .iter()
-                        .filter(|e| e.kind == "sku_page")
-                        .flat_map(|e| e.data["skus"].as_array().into_iter().flatten())
-                        .filter(|sku| family.gpu_sku(sku, spot))
-                        .flat_map(|sku| sku["serviceRegions"].as_array().into_iter().flatten())
-                        .filter_map(Value::as_str)
-                        .collect();
-                    for region in regions {
-                        let Some(confirmed) = availability(name, region) else {
-                            continue;
-                        };
-                        let Some(price) = gcp_machine_price(&cloud_events, &spec, region, spot)
-                        else {
-                            *excluded
-                                .entry("gcp missing_or_ambiguous_price".into())
-                                .or_insert(0) += 1;
-                            continue;
-                        };
-                        rows.push(Row {
-                            provider: "gcp".into(),
-                            region: region.into(),
-                            zone: None,
-                            zone_id: None,
-                            project_id: None,
-                            machine_type: name.into(),
-                            gpu_model: model.name().into(),
-                            gpu_count: count,
-                            spot,
-                            usd_per_hour: price,
-                            usd_per_gpu_hour: price / Decimal::from(count),
-                            availability_confirmed: confirmed,
-                            observed_at: started,
-                            excludes: ["additional_disks", "network", "ip_addresses"]
-                                .map(String::from)
-                                .into(),
-                        });
-                    }
-                }
+                });
+            }
+            for (reason, count) in reasons {
+                *excluded.entry(format!("gcp {reason}")).or_insert(0) += count;
             }
             continue;
         }
@@ -377,24 +422,21 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
         for (reason, count) in normalized.excluded {
             *excluded.entry(format!("{cloud} {reason}")).or_insert(0) += count;
         }
-        rows.extend(normalized.offerings.into_iter().filter_map(|o| {
-            let confirmed = availability(&o.key.machine_type, &o.key.region)?;
-            Some(Row {
-                provider: o.key.provider,
-                region: o.key.region,
-                zone: o.key.zone,
-                zone_id: o.zone_id,
-                project_id: o.key.project_id,
-                machine_type: o.key.machine_type,
-                gpu_model: o.gpu_model,
-                gpu_count: o.key.gpu_count,
-                spot: o.key.spot,
-                usd_per_hour: o.usd_per_hour,
-                usd_per_gpu_hour: o.usd_per_hour / Decimal::from(o.key.gpu_count),
-                availability_confirmed: confirmed,
-                observed_at: o.observed_at,
-                excludes: o.excluded,
-            })
+        rows.extend(normalized.offerings.into_iter().map(|o| Row {
+            provider: o.key.provider,
+            region: o.key.region,
+            zone: o.key.zone,
+            zone_id: o.zone_id,
+            project_id: o.key.project_id,
+            machine_type: o.key.machine_type,
+            gpu_model: o.gpu_model,
+            gpu_count: o.key.gpu_count,
+            spot: o.key.spot,
+            usd_per_hour: o.usd_per_hour,
+            usd_per_gpu_hour: o.usd_per_hour / Decimal::from(o.key.gpu_count),
+            inventory_seen: o.inventory_seen,
+            observed_at: o.observed_at,
+            excludes: o.excluded,
         }));
     }
     rows.retain(|r| {
@@ -440,12 +482,7 @@ fn table_cells(r: &Row) -> [String; 10] {
         if r.spot { "spot" } else { "on-demand" }.into(),
         format!("{:.4}", r.usd_per_hour.round_dp(4)),
         format!("{:.4}", r.usd_per_gpu_hour.round_dp(4)),
-        if r.availability_confirmed {
-            "confirmed"
-        } else {
-            "unconfirmed"
-        }
-        .into(),
+        if r.inventory_seen { "seen" } else { "unseen" }.into(),
     ]
 }
 
@@ -489,7 +526,7 @@ pub async fn write(rows: &[Row], format: Format, mut out: impl AsyncWrite + Unpi
                 "MARKET",
                 "USD/HOUR",
                 "USD/GPU-HOUR",
-                "AVAILABILITY",
+                "INVENTORY",
             ];
             let lines: Vec<[String; 10]> = std::iter::once(header.map(String::from))
                 .chain(rows.iter().map(table_cells))

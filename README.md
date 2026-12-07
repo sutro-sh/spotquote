@@ -28,8 +28,8 @@ From a checkout, run `cargo install --path . --locked` in this directory. There
 
 ### Run the service
 
-This config collects AWS spot prices for 8×H100 machines in three regions, with
-your AWS CLI credentials:
+This config collects GCP spot prices for 8×H100 machines in three regions, with
+your Application Default Credentials:
 
 ```bash
 openssl rand -hex 32 > client.token
@@ -39,17 +39,17 @@ cat > service.json <<'EOF'
   "database": "catalog.sqlite",
   "clients": [{"token_file": "client.token", "scopes": ["default"]}],
   "sources": [
-    {"id": "aws-spot", "scope": "default", "provider": "aws", "market": "spot",
-     "types": ["H100:8"], "regions": ["us-east-1", "us-east-2", "us-west-2"],
-     "credential_helper": "aws"}
+    {"id": "gcp-spot", "scope": "default", "provider": "gcp", "market": "spot",
+     "types": ["H100:8"], "regions": ["us-central1", "us-east4", "europe-west4"]}
   ]
 }
 EOF
 spotquote serve --service-config service.json
 ```
 
+If your credentials don't name a project, add `"gcp_project"` to the source.
 Query it with `TOKEN=$(cat client.token)` once the first collection finishes, a
-few seconds later. [docs/service.md](docs/service.md) covers the other clouds
+few seconds later. [docs/service.md](https://github.com/sutro-sh/spotquote/blob/main/docs/service.md) covers the other clouds
 and running it in a container.
 
 ### Try the CLI
@@ -76,27 +76,27 @@ spotquote prices --gpu H100:1 --format json
 
 Each JSON row has `provider`, `region`, `zone`, `zone_id`, `project_id`,
 `machine_type`, `gpu_model`, `gpu_count`, `spot`, `usd_per_hour`,
-`usd_per_gpu_hour`, `availability_confirmed`, `observed_at` and `excludes`.
+`usd_per_gpu_hour`, `inventory_seen`, `observed_at` and `excludes`.
 
 ## Commands
 
 | Command            | What it does                                                                                                                                       |
 |--------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
-| `spotquote serve`  | Run a persistent quote service with an authenticated HTTP API. [Guide](docs/service.md)                                                            |
-| `spotquote prices` | Fetch now and print USD/hour per machine, region and market. [Reference](docs/cli.md#prices)                                                       |
-| `spotquote fetch`  | Save every raw provider record as JSON Lines, for audit or your own normalization. [Reference](docs/cli.md#fetch), [format](docs/output-format.md) |
+| `spotquote serve`  | Run a persistent quote service with an authenticated HTTP API. [Guide](https://github.com/sutro-sh/spotquote/blob/main/docs/service.md)                                                            |
+| `spotquote prices` | Fetch now and print USD/hour per machine, region and market. [Reference](https://github.com/sutro-sh/spotquote/blob/main/docs/cli.md#prices)                                                       |
+| `spotquote fetch`  | Save every raw provider record as JSON Lines, for audit or your own normalization. [Reference](https://github.com/sutro-sh/spotquote/blob/main/docs/cli.md#fetch), [format](https://github.com/sutro-sh/spotquote/blob/main/docs/output-format.md) |
 
 ## Credentials
 
-| Cloud  | What spotquote needs                                                                                                                                                                                                                  |
-|--------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| AWS    | A profile or environment credentials with `pricing:GetProducts`, `pricing:GetAttributeValues`, and EC2 describe permissions for regions, zones, instance types, instance type offerings and spot price history.                       |
-| Azure  | An Azure CLI login with read access to a subscription. Prices come from the public retail API; the subscription's Resource SKUs list shows where each VM size is offered.                                                             |
-| GCP    | Application Default Credentials or a service-account JSON file, with the Cloud Billing API enabled. `prices` also needs a project with the Compute Engine API enabled and `compute.machineTypes.list`, which Compute Viewer includes. |
-| Nebius | An IAM token or the `nebius` CLI. Quotes come from the projects you can access.                                                                                                                                                       |
+| Cloud  | What spotquote needs                                                                                                                                                                                                                          |
+|--------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| AWS    | A profile or environment credentials with `pricing:GetProducts`, `pricing:GetAttributeValues`, and EC2 describe permissions for regions, zones, instance types, instance type offerings and spot price history.                               |
+| Azure  | An Azure CLI login with read access to a subscription. Prices come from the public retail API; the subscription's Resource SKUs list shows where each VM size is offered.                                                                     |
+| GCP    | Application Default Credentials or a service-account JSON file, with the Cloud Billing API enabled. Listing machines also needs a project with the Compute Engine API enabled and `compute.machineTypes.list`, which Compute Viewer includes. |
+| Nebius | An IAM token or the `nebius` CLI. Quotes come from the projects you can access.                                                                                                                                                               |
 
 Credential flags, saved defaults and exact permissions are in
-[docs/cli.md](docs/cli.md#coverage-and-credentials). spotquote never launches or
+[docs/cli.md](https://github.com/sutro-sh/spotquote/blob/main/docs/cli.md#coverage-and-credentials). spotquote never launches or
 modifies resources.
 
 ## What a scheduler can rely on
@@ -122,14 +122,23 @@ what it collected, records the failure in its output and also exits with 2.
 
 ## Freshness
 
-`spotquote prices` asks every cloud again on each run. `spotquote serve` starts
-a collection every two minutes by default, so a price the cloud publishes is
-served within a few minutes. Clouds reprice on their own clocks. In late 2026,
-AWS moved spot prices on the hour a few times a day, in small steps. GCP changed
-them at most once a week, on Mondays. Nebius changed them within the day, at any
-minute. Shared catalogs are typically rebuilt every few hours, and some are
-updated by hand. [Freshness](docs/rate-limits.md#freshness) has what we
-measured.
+`spotquote serve` collects every two minutes by default and never serves a
+price past its expiry. `spotquote prices` asks every cloud again on each run.
+
+That matters most on clouds like Nebius, which reprices spot continuously. We have observed occasions where
+every spot price in Nebius's public list had been set in the
+previous 80 minutes, and B300 spot ran from $5.50 to $21.60 per GPU-hour
+depending on region. Nebius quotes can also reflect your account's offers, which
+no shared catalog can show. 
+
+On the hyperscalers, high freshness is less critical but not unimportant. AWS moves spot prices on the hour, in small steps,
+and GCP at most once a week.  [Freshness](https://github.com/sutro-sh/spotquote/blob/main/docs/rate-limits.md#freshness) has what we measured.
+
+## Performance
+
+On a t3.small (2 vCPUs) with the client in the same region, `serve` ranked a
+5,893-price snapshot in 66 ms at the median and handled up to 126,000 quotes per
+second. A 100-key lookup took 2.2 ms at the median.
 
 ## Prices you can rank
 
@@ -138,9 +147,9 @@ measured.
   same physical zone in every account.
 - GCP machines are priced whole, from the billing catalog's CPU, memory, GPU and
   bundled Local SSD rates.
-- `spotquote prices` lists a machine only where the cloud's own inventory says
-  it sells it in that region. If your account can't read that inventory, the row
-  stays with `availability_confirmed: false`.
+- A machine is listed only where the cloud's own inventory says it sells it in
+  that region. If your account can't read that inventory, the row stays with
+  `inventory_seen: false`.
 - A missing or ambiguous price is dropped and counted, never shown as zero.
 
 Prices come straight from the AWS Price List API and EC2 spot price history, the
@@ -155,31 +164,31 @@ A price is for the machine alone. Extra disks, network traffic and IP addresses
 are excluded, and GCP prices include the Local SSD a machine comes with. Prices
 are list prices, except Nebius quotes, which can reflect your account's offers.
 Private discounts are not applied.
-[docs/cli.md](docs/cli.md#prices) lists the 21 GPU models it covers and what is
+[docs/cli.md](https://github.com/sutro-sh/spotquote/blob/main/docs/cli.md#prices) lists the 21 GPU models it covers and what is
 left out.
 
 ## Integrations
 
 Any scheduler can run `spotquote serve` and use its
-[HTTP API](docs/service.md#api). For one-off reads, it can call
+[HTTP API](https://github.com/sutro-sh/spotquote/blob/main/docs/service.md#api). For one-off reads, it can call
 `spotquote prices --format json`.
 
 For SkyPilot, `spotquote fetch gpu --skypilot-output` writes an ordered resource
-list ranked by fresh prices. See [docs/skypilot.md](docs/skypilot.md).
+list ranked by fresh prices. See [docs/skypilot.md](https://github.com/sutro-sh/spotquote/blob/main/docs/skypilot.md).
 
 The Python package is a typed client for the CLI and the HTTP service. See
-[docs/python.md](docs/python.md).
+[docs/python.md](https://github.com/sutro-sh/spotquote/blob/main/docs/python.md).
 
 ## Documentation
 
-- [Command-line reference](docs/cli.md)
-- [Output format](docs/output-format.md)
-- [Rate limits and freshness](docs/rate-limits.md)
-- [Running the service](docs/service.md)
-- [SkyPilot export](docs/skypilot.md)
-- [Python API](docs/python.md)
-- [Contributing](CONTRIBUTING.md)
+- [Command-line reference](https://github.com/sutro-sh/spotquote/blob/main/docs/cli.md)
+- [Output format](https://github.com/sutro-sh/spotquote/blob/main/docs/output-format.md)
+- [Rate limits and freshness](https://github.com/sutro-sh/spotquote/blob/main/docs/rate-limits.md)
+- [Running the service](https://github.com/sutro-sh/spotquote/blob/main/docs/service.md)
+- [SkyPilot export](https://github.com/sutro-sh/spotquote/blob/main/docs/skypilot.md)
+- [Python API](https://github.com/sutro-sh/spotquote/blob/main/docs/python.md)
+- [Contributing](https://github.com/sutro-sh/spotquote/blob/main/CONTRIBUTING.md)
 
 ## License
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](https://github.com/sutro-sh/spotquote/blob/main/LICENSE)

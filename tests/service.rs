@@ -438,6 +438,31 @@ async fn inventory_is_cached_across_refreshes_but_prices_are_not() {
     assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
+#[tokio::test]
+async fn reduced_inventory_is_cached_until_what_it_was_reduced_for_changes() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let fixture = Fixture::new();
+    let store = Arc::new(Store::open(&fixture.config.database).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": ["a", "b"]})))
+        .mount(&server)
+        .await;
+    let http = Http::persistent(20, store, "azure")
+        .await
+        .unwrap()
+        .scoped_inventory_cache("source".into());
+    let first = |page: Value| Ok(page["value"][0].clone());
+    for variant in ["sizes-1", "sizes-1", "sizes-2"] {
+        let kept = http
+            .reduced_inventory(&server.uri(), None, variant, first)
+            .await
+            .unwrap();
+        assert_eq!(kept, json!("a"));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 #[test]
 fn windows_win_meters_cannot_replace_linux_prices() {
     let fixture = Fixture::new();
@@ -523,6 +548,51 @@ fn customer_aws_offerings_get_whole_vm_quotes_for_the_requested_gpu_counts() {
         assert_eq!(offer.key.gpu_count, 1);
         assert_eq!(offer.usd_per_hour.to_string(), "1.25");
     }
+}
+#[test]
+fn serve_drops_machines_a_region_does_not_sell_and_keeps_unread_regions_unseen() {
+    let source = serde_json::from_value(json!({"provider": "aws", "id": "aws", "scope": "s",
+        "market": "on_demand", "types": ["H100:8"], "regions": ["listed", "missing", "unread"]}))
+    .unwrap();
+    let product = |region: &str| {
+        json!({
+            "product": {"attributes": {
+                "instanceType": "p5.48xlarge", "regionCode": region, "operatingSystem": "Linux",
+                "tenancy": "Shared", "preInstalledSw": "NA", "capacitystatus": "Used",
+                "marketoption": "OnDemand", "operation": "RunInstances"
+            }},
+            "terms": {"OnDemand": {"term": {
+                "effectiveDate": "2020-01-01T00:00:00Z",
+                "priceDimensions": {"compute": {"unit": "Hrs", "beginRange": "0",
+                    "endRange": "Inf", "pricePerUnit": {"USD": "55.04"}}}
+            }}}
+        })
+        .to_string()
+    };
+    let offerings = |region: &str, machine: &str| {
+        let mut event = raw_event(
+            "aws",
+            "instance_type_offering_page",
+            json!({"xml": format!("<r><item><instanceType>{machine}</instanceType></item></r>")}),
+        );
+        event.scope = region.into();
+        event
+    };
+    let products = ["listed", "missing", "unread"].map(product);
+    let events = [
+        raw_event("aws", "retail_product_page", json!({"PriceList": products})),
+        offerings("listed", "p5.48xlarge"),
+        // The region's list was read and doesn't include the machine.
+        offerings("missing", "p5.4xlarge"),
+    ];
+    let data = service::offering::build(&source, &events, Utc::now()).unwrap();
+    let seen: Vec<_> = data
+        .offerings
+        .iter()
+        .map(|o| (o.key.region.as_str(), o.inventory_seen))
+        .collect();
+    assert_eq!(seen, [("listed", true), ("unread", false)]);
+    assert!(data.excluded.is_empty(), "{:?}", data.excluded);
 }
 #[test]
 fn nebius_private_quotes_stay_bound_to_their_projects() {
@@ -612,6 +682,75 @@ fn gcp_requires_every_approved_component_including_local_storage() {
             .offerings
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_gcp_source_without_machines_quotes_each_zone_without_components() {
+    let fixture = Fixture::new();
+    let source = parse_config(json!([{"id": "gcp", "scope": "tenant-a", "provider": "gcp",
+        "types": ["H100:8"]}]))
+    .sources
+    .remove(0);
+    let sku = |group: &str, family: &str, description: &str, nanos: u32, unit: &str| {
+        json!({"skuId": group, "description": description,
+            "category": {"resourceFamily": family, "resourceGroup": group, "usageType": "Preemptible"},
+            "serviceRegions": ["region"],
+            "pricingInfo": [{"effectiveTime": "2026-01-01T00:00:00Z", "pricingExpression": {
+                "usageUnit": unit, "tieredRates": [{"startUsageAmount": 0,
+                    "unitPrice": {"currencyCode": "USD", "units": "0", "nanos": nanos}}]}}]})
+    };
+    let machine = json!({"name": "a3-highgpu-8g", "description": "Accelerator Optimized: 8 GPU",
+        "guestCpus": 208, "memoryMb": 1872 * 1024, "bundledLocalSsds": {"partitionCount": 16},
+        "accelerators": [{"guestAcceleratorType": "nvidia-h100-80gb", "guestAcceleratorCount": 8}]});
+    let events = [
+        raw_event(
+            "gcp",
+            "sku_page",
+            json!({"skus": [
+                sku("CPU", "Compute", "Spot Preemptible A3 Instance Core", 10_000_000, "h"),
+                sku("RAM", "Compute", "Spot Preemptible A3 Instance Ram", 1_000_000, "GiBy.h"),
+                sku("GPU", "Compute", "Nvidia H100 80GB GPU attached to Spot Preemptible VMs",
+                    500_000_000, "h"),
+                sku("LocalSSD", "Storage",
+                    "SSD backed Local Storage attached to Spot Preemptible VMs", 73_000_000,
+                    "GiBy.mo")]}),
+        ),
+        raw_event(
+            "gcp",
+            "machine_type_page",
+            json!({"items": {
+                "zones/region-a": {"machineTypes": [machine.clone()]},
+                "zones/region-b": {"machineTypes": [machine]},
+                "zones/region-c": {"warning": {"code": "NO_RESULTS_ON_PAGE"}}}}),
+        ),
+    ];
+    let data = service::offering::build(&source, &events, Utc::now()).unwrap();
+    let zones: Vec<_> = data
+        .offerings
+        .iter()
+        .map(|o| (o.key.zone.as_deref(), o.inventory_seen))
+        .collect();
+    assert_eq!(zones, [(Some("region-a"), true), (Some("region-b"), true)]);
+    let state = State::open(&fixture.config).await.unwrap();
+    let offerings = data.offerings.iter().map(|o| json!(o)).collect();
+    install(&state, snapshot("gcp", offerings)).await;
+    let key = json!({"provider": "gcp", "region": "region", "zone": "region-a",
+        "machine_type": "a3-highgpu-8g", "gpu_count": 8, "spot": true, "project_id": null});
+    let mut with_components = key.clone();
+    with_components["gcp_price_components"] =
+        json!([{"sku_id": "CPU", "quantity": "208", "usage_unit": "h", "usage_type": null}]);
+    let (status, response) = request(
+        &state,
+        "/v1/quotes",
+        Some(json!({"scope": "tenant-a", "offerings": [key, with_components]})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let results = &response["results"];
+    // 208 vCPU x 0.01 + 1872 GiB x 0.001 + 8 GPU x 0.5
+    // + 6000 GiB Local SSD x 0.073 per month / 730 hours
+    assert_eq!(results[0]["quote"]["usd_per_hour"], "8.552");
+    assert_eq!(results[1]["unavailable_reason"], "not_found");
 }
 
 #[test]
@@ -1004,6 +1143,29 @@ fn parse_config(sources: Value) -> Config {
         "sources": sources
     }))
     .unwrap()
+}
+
+#[test]
+fn existing_gcp_and_aws_sources_keep_their_published_generations() {
+    // Fingerprints these sources had before the inventory check and GCP sources
+    // without `gcp_machines` existed.
+    let sources = parse_config(json!([
+        {"id": "g", "scope": "s", "provider": "gcp", "credentials": "/run/catalog/gcp.json",
+         "regions": ["us-central1"], "gcp_machines": [{"machine_type": "a3-highgpu-8g",
+            "region": "us-central1", "zones": ["us-central1-a"], "gpu_model": "H100",
+            "gpu_count": 8, "spot": true,
+            "components": [{"sku_id": "x", "quantity": "1", "usage_unit": "h"}]}]},
+        {"id": "a", "scope": "s", "provider": "aws", "market": "on_demand",
+         "types": ["H100:8"], "regions": ["us-east-1"]}
+    ]))
+    .sources;
+    assert_eq!(
+        sources.iter().map(|s| s.fingerprint()).collect::<Vec<_>>(),
+        [
+            "b10d3c5bc6ac6352d00afbf702ab6074c6bd523167934ecf2803a3bc3777eca1",
+            "c674182b621c9ba0dc78269070c2b160de9829338ddf27e0b109b6b8949cf21f"
+        ]
+    );
 }
 
 #[test]

@@ -1,12 +1,13 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "spotquote"
 version = "0.1.0"
 description = "Python client for spotquote, which serves spot prices for GPUs from AWS, GCP, Azure, and Nebius."
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 readme = "README.md"
 dependencies = []

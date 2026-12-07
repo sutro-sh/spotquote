@@ -83,10 +83,11 @@ late 2026:
 - **GCP:** Spot GPU SKUs for A100, H100, H200, B200 and L4, September to
   November 2026. Prices changed only on Mondays at 00:00 Pacific, mostly in
   steps of -5%, +5% or +10%.
-- **Nebius:** its public spot price list showed B300 spot in eu-west2 at $12.60
-  per GPU-hour from 23:06 UTC on December 3, 2026, and at $13.80 from 02:26 UTC
-  the next day. In us-north1 it went from $10.50 to $9.00 over the same hours.
-  Changes take effect at any minute.
+- **Nebius:** prices in its public spot price list **take effect at any minute**.
+  Within a few hours, B300 spot rose 10% in eu-west2 and fell 14% in us-north1.
+  Over the next few days it rose another 57% in eu-west2 and fell another 39% in
+  us-north1, and in uk-south1 it went from \$0.99 to \$8.30 per GPU-hour. At
+  one point, every price in the list had been set in the previous 80 minutes.
 
 ## Sources
 

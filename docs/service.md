@@ -136,7 +136,8 @@ prices can be collected less often, with a longer lifetime:
 - Within a scope, each provider market belongs to exactly one source. Two
   sources that both cover a provider's spot or on-demand prices are rejected.
 - AWS collects spot prices from EC2 and on-demand prices from the Pricing API,
-  so a single-market AWS source skips the other half of the requests. For other
+  so a single-market AWS source skips the other half of the price requests. Both
+  read EC2 instance type offerings (see [Inventory](#inventory)). For other
   providers, a single-market source collects the same data and keeps only its
   market's rows.
 - Omitting `market` means `both`. Existing sources keep their identity and
@@ -144,9 +145,12 @@ prices can be collected less often, with a longer lifetime:
 
 ### Inventory cache
 
-AWS hardware and region inventory, and Nebius project and platform metadata, use
-a separate, persisted 24-hour cache. The cache is scoped to the source
-configuration. Price responses are never stored in it.
+AWS hardware and region inventory, Azure's priced VM sizes per region, GCP
+machine types, and Nebius project and platform metadata use a separate,
+persisted 24-hour cache.
+The cache is scoped to the source configuration. Price responses are never
+stored in it. A machine a cloud starts selling in a region can take a day to
+appear.
 
 ### Scan size
 
@@ -166,10 +170,35 @@ configuration. Price responses are never stored in it.
 - Discovery can explicitly request stale rows. `/v1/quotes` never returns an
   expired quote.
 - Prices are decimal USD per VM-hour.
-- GCP prices are built from explicit component quantities and units, listed in
-  the source's `gcp_machines` entries. These include mandatory storage.
+- GCP prices come from the billing catalog. A source without `gcp_machines`
+  prices each machine from its CPU, memory, GPU and bundled Local SSD rates, as
+  `spotquote prices` does. A source with `gcp_machines` sums the billing
+  components each entry lists, mandatory storage included.
 - Boot disks, network and IPs are excluded.
 - Prices do not establish capacity or a provider-enforced bid.
+
+### Inventory
+
+An offering appears only where the cloud says it sells that machine in that
+region, as in `spotquote prices`:
+
+- AWS: EC2 instance type offerings in each region the account has enabled, for
+  spot and on-demand sources alike. An on-demand-only source needs
+  `ec2:DescribeInstanceTypeOfferings` and `ec2:DescribeInstanceTypes`.
+- Azure: the Resource SKUs list for each priced region. It needs an Azure CLI
+  login; `credential_helper` names the CLI, `az` by default. Without a login,
+  the source serves its retail prices as before, all with `inventory_seen:
+  false`.
+- GCP: Compute Engine machine types per zone, for a source without
+  `gcp_machines`. Offerings from explicit `gcp_machines` are not checked, so
+  their `inventory_seen` is false.
+- Nebius quotes only what each project's region offers.
+
+`inventory_seen` is true when spotquote saw the cloud's list of machines it
+sells in that region and the machine was on it, and false when it couldn't read
+that list (machines the list excludes are dropped, so false never means "not
+sold there"). Account limits don't hide offerings: a VM size Azure blocks for
+your subscription still appears. Quotas and free capacity aren't checked.
 
 ## Configuration
 
@@ -182,12 +211,26 @@ A minimal `service.json`:
   "clients": [{"token_file": "/run/catalog/client.token", "scopes": ["default"]}],
   "sources": [
     {"id": "default-aws", "scope": "default", "provider": "aws", "types": ["H100:1"], "regions": ["us-east-2", "eu-north-1"]},
+    {"id": "default-gcp", "scope": "default", "provider": "gcp", "types": ["H100:8"], "regions": ["us-central1", "us-east4"]},
     {"id": "public-azure", "scope": "default", "provider": "azure", "types": ["H100:1"]}
   ]
 }
 ```
 
 Review each source's GPU selectors and regions before you start the service.
+
+### GCP sources
+
+A GCP source prices every machine type of its `types` in its `regions`, or in
+every region when `regions` is omitted. It reads the machine types from the
+Compute Engine API of `gcp_project`, or of the credential's project when that is
+omitted. That project needs the API enabled and `compute.machineTypes.list`,
+which Compute Viewer includes. Each offering is keyed by a zone that lists the
+machine. In a region the project can't see, there is one offering with
+`zone: null`, and `inventory_seen` is false.
+
+A source can list `gcp_machines` instead: exact machines, their zones and the
+billing components that make up each price. It then reads no machine types.
 
 ### Scopes
 
@@ -216,12 +259,13 @@ Credentials renew at the start of each fetch.
 | AWS | A bundled credential-chain helper. Use the EC2 instance role, or a mounted AWS config via `AWS_CONFIG_FILE`. |
 | GCP | Application Default Credentials, or the mounted service-account JSON file. |
 | Nebius | The normal service-account JSON. A bundled SDK helper obtains a fresh token. |
-| Azure | None. Retail prices are public. |
+| Azure | None for prices, which are public. The image has no Azure CLI, so its Azure offerings skip the [inventory](#inventory) check. |
 
 - For AWS, collect with the same AWS account that launches your GPU workers. A
   zone name can identify different physical availability zones in different
   accounts.
-- An explicit `credential_helper` overrides the default helper.
+- An explicit `credential_helper` overrides the default helper. For Azure, it
+  names the Azure CLI.
 - Locally, outside the image, use `credential_helper: "aws"` with an installed
   AWS CLI that supports `configure export-credentials`.
 - For the permissions each provider needs, see
@@ -281,6 +325,7 @@ A 5,000-key quote response shrinks about tenfold.
 - Filters: provider, region and spot, in addition to GPU model and count.
 - Paging: `offset` and `limit` (maximum 5000).
 - Optional `include_stale=true` also returns stale rows.
+- Each offering has `inventory_seen`. See [Inventory](#inventory).
 - Responses include generation IDs. Restart paging if the generations change
   between pages.
 
@@ -293,10 +338,13 @@ A 5,000-key quote response shrinks about tenfold.
 - At most 5,000 exact keys per request, in a body of at most 4 MiB, so one
   request can price a large candidate ranking. A GCP key, the largest, is about
   600 bytes.
-- Each result echoes its key. It has either a fresh quote or a reason:
-  `not_found`, `stale` or `ambiguous`.
+- Each result echoes its key. It has either a fresh quote, with
+  `inventory_seen`, or a reason: `not_found`, `stale` or `ambiguous`.
 - A key contains provider, region, zone, machine_type, GPU count, spot flag,
   project ID, and the GCP component list when applicable.
+- A GCP key's zone and `gcp_price_components` must equal the offering's.
+  Offerings from `gcp_machines` list their components. Other GCP offerings list
+  none, so quote them with an empty list or leave the field out.
 
 ### `GET /v1/status`
 

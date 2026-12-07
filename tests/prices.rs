@@ -343,14 +343,14 @@ fn gcp_a3_sums_cpu_ram_gpu_and_bundled_local_ssd() {
     ];
     finish(&mut events);
     let result = prices::build(&events, &query(&["H100:8"]), started()).unwrap();
-    let row = |region: &str, confirmed: bool| {
+    let row = |region: &str, seen: bool| {
         json!({
             "provider":"gcp","region":region,"zone":null,"zone_id":null,"project_id":null,
             "machine_type":"a3-highgpu-8g","gpu_model":"H100","gpu_count":8,"spot":true,
             // 208 vCPU x 0.01 + 1872 GiB x 0.001 + 8 GPU x 2
             // + 6000 GiB Local SSD x 0.073 per month / 730 hours
             "usd_per_hour":"20.552","usd_per_gpu_hour":"2.569",
-            "availability_confirmed":confirmed,
+            "inventory_seen":seen,
             "observed_at":"2026-11-10T23:30:00Z",
             "excludes":["additional_disks","network","ip_addresses"]
         })
@@ -661,13 +661,7 @@ fn rows_need_the_cloud_to_offer_the_machine_where_it_can_be_checked() {
     let mut seen: Vec<_> = result
         .rows
         .iter()
-        .map(|r| {
-            (
-                r.provider.as_str(),
-                r.region.as_str(),
-                r.availability_confirmed,
-            )
-        })
+        .map(|r| (r.provider.as_str(), r.region.as_str(), r.inventory_seen))
         .collect();
     seen.sort();
     assert_eq!(

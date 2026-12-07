@@ -477,6 +477,7 @@ async fn collect(
                 inventory: inventory.as_ref().map(|i| providers::azure::Account {
                     cli: i.azure_cli.clone(),
                     subscription: i.azure_subscription.clone(),
+                    login_optional: false,
                 }),
             }),
             Cloud::Gcp => Arc::new(providers::gcp::Gcp {

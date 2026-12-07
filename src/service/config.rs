@@ -42,6 +42,11 @@ pub struct Source {
     pub credential_helper: Option<String>,
     #[serde(default)]
     pub gcp_machines: Vec<GcpMachine>,
+    /// The project whose Compute Engine API lists GCP machine types for a source
+    /// without `gcp_machines` [default: the credential's]. Omitted from the
+    /// fingerprint when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_project: Option<String>,
     // Omitted from the fingerprint at its default, so existing sources keep
     // their published generations.
     #[serde(default, skip_serializing_if = "both_markets")]
@@ -155,6 +160,10 @@ impl Config {
             for machine in &source.gcp_machines {
                 machine.validate()?;
             }
+            ensure!(
+                source.gcp_project.is_none() || source.provider == "gcp",
+                "gcp_project applies only to GCP sources"
+            );
         }
         for client in &self.clients {
             ensure!(!client.scopes.is_empty(), "client must have scopes");
@@ -242,12 +251,23 @@ impl Source {
                 regions: self.regions.clone(),
                 market: self.market,
             }),
-            // The service prices from retail and billing catalogs only.
-            "azure" => Arc::new(providers::azure::Azure { inventory: None }),
+            // Retail prices need no credentials. With an Azure CLI login, the
+            // Resource SKUs list also shows where each priced size is sold.
+            "azure" => Arc::new(providers::azure::Azure {
+                inventory: Some(providers::azure::Account {
+                    cli: self
+                        .credential_helper
+                        .clone()
+                        .unwrap_or_else(|| "az".into()),
+                    subscription: None,
+                    login_optional: true,
+                }),
+            }),
+            // Without `gcp_machines`, the machines come from the inventory.
             "gcp" => Arc::new(providers::gcp::Gcp {
                 credentials: self.credentials.clone(),
-                inventory: false,
-                project: None,
+                inventory: self.gcp_machines.is_empty(),
+                project: self.gcp_project.clone(),
             }),
             "nebius" => Arc::new(providers::nebius::Nebius {
                 cli: self.credential_helper.clone().unwrap_or_else(|| {

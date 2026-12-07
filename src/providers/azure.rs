@@ -15,6 +15,9 @@ pub struct Account {
     pub cli: String,
     /// [default: the Azure CLI's current subscription]
     pub subscription: Option<String>,
+    /// Without a login, list nothing instead of failing. Retail prices alone
+    /// need no credentials, so a service source keeps working without one.
+    pub login_optional: bool,
 }
 #[async_trait]
 impl Provider for Azure {
@@ -78,12 +81,13 @@ async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Res
     if let Some(subscription) = &account.subscription {
         args.extend(["--subscription", subscription]);
     }
-    let login: Value = serde_json::from_str(
-        &super::command(&account.cli, &args)
-            .await
-            .map_err(|_| anyhow::anyhow!("Azure login unavailable; run `az login`"))?,
-    )
-    .map_err(|_| anyhow::anyhow!("Azure CLI returned an unexpected token response"))?;
+    let login = match super::command(&account.cli, &args).await {
+        Ok(login) => login,
+        Err(_) if account.login_optional => return Ok(()),
+        Err(_) => anyhow::bail!("Azure login unavailable; run `az login`"),
+    };
+    let login: Value = serde_json::from_str(&login)
+        .map_err(|_| anyhow::anyhow!("Azure CLI returned an unexpected token response"))?;
     let token = login["accessToken"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Azure CLI returned no access token"))?;
@@ -105,9 +109,12 @@ async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Res
     let base = format!(
         "https://management.azure.com/subscriptions/{subscription}/providers/Microsoft.Compute/skus"
     );
+    let mut variant: Vec<&str> = sizes.iter().map(String::as_str).collect();
+    variant.sort();
+    let variant = variant.join(",");
     let results: Vec<Result<()>> = stream::iter(regions)
         .map(|region| {
-            let (base, sizes) = (&base, &sizes);
+            let (base, sizes, variant) = (&base, &sizes, &variant);
             async move {
                 let mut url = reqwest::Url::parse(base)?;
                 url.query_pairs_mut()
@@ -118,46 +125,55 @@ async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Res
                 let mut seen = HashSet::new();
                 loop {
                     anyhow::ensure!(seen.insert(next.clone()), "repeated Azure pagination link");
-                    let page = ctx.http.json(&next, Some(token)).await?;
-                    let vms: Vec<&Value> = page["value"]
-                        .as_array()
-                        .ok_or_else(|| anyhow::anyhow!("Azure SKU page missing value"))?
-                        .iter()
-                        .filter(|sku| sku["resourceType"] == "virtualMachines")
-                        .collect();
-                    // Only the priced sizes are kept. The counts record whether
-                    // this subscription can use any VM size in the region.
-                    let unrestricted = vms
-                        .iter()
-                        .filter(|sku| {
-                            !sku["restrictions"]
+                    // Only the priced sizes are kept, also in the service's
+                    // inventory cache. The counts record whether this
+                    // subscription can use any VM size in the region.
+                    let reduced = ctx
+                        .http
+                        .reduced_inventory(&next, Some(token), variant, |page| {
+                            let vms: Vec<&Value> = page["value"]
                                 .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|r| r["type"] == "Location")
+                                .ok_or_else(|| anyhow::anyhow!("Azure SKU page missing value"))?
+                                .iter()
+                                .filter(|sku| sku["resourceType"] == "virtualMachines")
+                                .collect();
+                            let unrestricted = vms
+                                .iter()
+                                .filter(|sku| {
+                                    !sku["restrictions"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .any(|r| r["type"] == "Location")
+                                })
+                                .count();
+                            let priced: Vec<&Value> = vms
+                                .iter()
+                                .copied()
+                                .filter(|sku| {
+                                    sku["name"]
+                                        .as_str()
+                                        .is_some_and(|n| sizes.contains(&n.to_ascii_lowercase()))
+                                })
+                                .collect();
+                            Ok(json!({
+                                "page": {
+                                    "value": priced,
+                                    "virtual_machine_skus": vms.len(),
+                                    "unrestricted_virtual_machine_skus": unrestricted,
+                                },
+                                "next": page["nextLink"],
+                            }))
                         })
-                        .count();
-                    let priced: Vec<&Value> = vms
-                        .iter()
-                        .copied()
-                        .filter(|sku| {
-                            sku["name"]
-                                .as_str()
-                                .is_some_and(|n| sizes.contains(&n.to_ascii_lowercase()))
-                        })
-                        .collect();
+                        .await?;
                     ctx.emit(
                         "resource_sku_page",
                         &region,
                         "arm:Microsoft.Compute/skus",
-                        json!({
-                            "value": priced,
-                            "virtual_machine_skus": vms.len(),
-                            "unrestricted_virtual_machine_skus": unrestricted,
-                        }),
+                        reduced["page"].clone(),
                     )
                     .await?;
-                    match page["nextLink"].as_str().filter(|link| !link.is_empty()) {
+                    match reduced["next"].as_str().filter(|link| !link.is_empty()) {
                         Some(link) => next = crate::http::next_url(&initial, link)?,
                         None => return Ok(()),
                     }

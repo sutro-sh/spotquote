@@ -353,9 +353,11 @@ impl Http {
 
     pub async fn json(&self, url: &str, bearer: Option<&str>) -> Result<serde_json::Value> {
         let parsed = reqwest::Url::parse(url)?;
-        let inventory = parsed.host_str() == Some("api.nebius.cloud")
+        let inventory = (parsed.host_str() == Some("api.nebius.cloud")
             && (parsed.path().starts_with("/iam/v2/projects/")
-                || parsed.path() == "/compute/v1/platforms");
+                || parsed.path() == "/compute/v1/platforms"))
+            || (parsed.host_str() == Some("compute.googleapis.com")
+                && parsed.path().ends_with("/aggregated/machineTypes"));
         let key = if inventory {
             self.cache_key(&self.client.get(url).build()?)
         } else {
@@ -377,6 +379,26 @@ impl Http {
             .json()
             .await
             .map_err(|_| anyhow::anyhow!("invalid provider JSON"))?;
+        self.cache(key.as_deref(), &serde_json::to_string(&value)?)?;
+        Ok(value)
+    }
+
+    /// An inventory page that is kept only as `reduce` leaves it, such as an
+    /// Azure region's priced VM sizes out of its multi-megabyte list. `variant`
+    /// names what the reduction depends on; a different one fetches again.
+    pub async fn reduced_inventory(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        variant: &str,
+        reduce: impl FnOnce(serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        // Hashed with the variant as if it were the request body.
+        let key = self.cache_key(&self.client.get(url).body(variant.to_owned()).build()?);
+        if let Some(body) = self.cached(key.as_deref())? {
+            return Ok(serde_json::from_str(&body)?);
+        }
+        let value = reduce(self.json(url, bearer).await?)?;
         self.cache(key.as_deref(), &serde_json::to_string(&value)?)?;
         Ok(value)
     }

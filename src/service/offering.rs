@@ -1,5 +1,9 @@
 use super::config::Source;
-use crate::{gpu, model::Event, normalize};
+use crate::{
+    gpu,
+    model::{Event, Market},
+    normalize,
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -69,6 +73,11 @@ pub struct Offering {
     pub gpu_model: String,
     pub zone_id: Option<String>,
     pub usd_per_hour: Decimal,
+    /// spotquote saw the cloud's list of machines it sells in this region, and
+    /// this machine was on it. False when it couldn't read that list. Generations
+    /// published before the check existed read as false.
+    #[serde(default)]
+    pub inventory_seen: bool,
     pub observed_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub source: String,
@@ -111,6 +120,27 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
         .map(|t| t.parse())
         .collect::<Result<Vec<gpu::GpuSelector>, _>>()
         .map_err(anyhow::Error::msg)?;
+    // A GCP source without `gcp_machines` prices what the inventory lists, as
+    // `prices` does.
+    let derived = if source.provider == "gcp" && source.gcp_machines.is_empty() {
+        let spot = match source.market {
+            Market::Both => None,
+            Market::Spot => Some(true),
+            Market::OnDemand => Some(false),
+        };
+        crate::prices::gcp_offers(
+            events,
+            &selectors,
+            spot,
+            &source.regions,
+            &mut result.excluded,
+        )?
+    } else {
+        vec![]
+    };
+    // As in `prices`: a machine the cloud's inventory leaves out of a region it
+    // lists is dropped; one in a region the account can't read is kept, unseen.
+    let inventory = crate::prices::inventory(&source.provider, events)?;
     let mut add = |key: Key,
                    model: String,
                    price: Option<Decimal>,
@@ -132,7 +162,13 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
                 .or_default() += 1;
             return;
         };
-        let included = if key.provider == "gcp" {
+        let Some(inventory_seen) = inventory
+            .as_ref()
+            .map_or(Some(true), |i| i.seen(&key.machine_type, &key.region))
+        else {
+            return;
+        };
+        let included = if !key.gcp_price_components.is_empty() {
             key.gcp_price_components
                 .iter()
                 .map(|c| c.sku_id.clone())
@@ -145,6 +181,7 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
             gpu_model: model,
             zone_id,
             usd_per_hour: price,
+            inventory_seen,
             observed_at: observed,
             expires_at: observed + chrono::Duration::seconds(source.max_age_seconds as i64),
             source: source.id.clone(),
@@ -263,6 +300,33 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
             }
         }
         "gcp" => {
+            // Prices are regional. A derived machine gets a key for each zone that
+            // lists it, or one without a zone where the region can't be seen.
+            for offer in derived {
+                let zones: Vec<Option<String>> = if offer.zones.is_empty() {
+                    vec![None]
+                } else {
+                    offer.zones.iter().map(|z| Some((*z).into())).collect()
+                };
+                for zone in zones {
+                    add(
+                        Key {
+                            provider: "gcp".into(),
+                            region: offer.region.into(),
+                            zone,
+                            machine_type: offer.machine_type.into(),
+                            gpu_count: offer.gpu_count,
+                            spot: offer.spot,
+                            project_id: None,
+                            gcp_price_components: vec![],
+                        },
+                        offer.gpu_model.name().into(),
+                        Some(offer.usd_per_hour),
+                        None,
+                        started,
+                    );
+                }
+            }
             for machine in &source.gcp_machines {
                 let price = gcp_total(events, machine, started);
                 for zone in &machine.zones {

@@ -134,9 +134,11 @@ impl Provider for Aws {
                         csv_records(&ctx, &region, &csv_url, StreamReader::new(bytes)).await
                     };
                     let spot = async {
-                        if !self.market.includes(true) || !enabled.contains(&region) {
+                        if !enabled.contains(&region) {
                             return Ok(());
                         }
+                        // On-demand rows also need the offerings, which show
+                        // where each instance type is sold.
                         let mut gpu_types = if ctx.types.is_empty() {
                             Vec::new()
                         } else {
@@ -148,6 +150,9 @@ impl Provider for Aws {
                             )
                             .await?
                         };
+                        if !self.market.includes(true) {
+                            return Ok(());
+                        }
                         for (action, kind) in [
                             ("DescribeAvailabilityZones", "zone_page"),
                             ("DescribeInstanceTypes", "instance_type_page"),
