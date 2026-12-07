@@ -100,14 +100,22 @@ After a failed collection:
   delay is capped at that eighth, and never more than one hour.
 - Otherwise the delay is capped at one hour, or at the refresh interval if that
   is longer.
+- If the next attempt would still be due too late, it is brought forward so
+  that a collection running to its deadline publishes before the current
+  quotes expire. This happens at most once per generation.
 
 For example, a source with hour-long quotes (`max_age_seconds: 3600`) retries at
 least every 7.5 minutes (8¼ with jitter) while failing. This holds even after its
 last generation expires.
 
+For example, a source that refreshes every 30 minutes with hour-long quotes
+would otherwise wait an hour after one failure, leaving its offerings without
+quotes for about half an hour. It now retries at least one deadline (4 minutes by
+default) before those quotes expire.
+
 A provider that recovers in the final minutes of a generation can still leave
-its offerings without quotes until the next attempt completes. Neither success
-nor failure makes a slow source scan faster.
+its offerings without quotes until the next attempt completes. Success never
+makes a slow source scan faster, and failure does so only for that one attempt.
 
 ### Separate spot and on-demand cadences
 

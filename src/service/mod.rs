@@ -276,8 +276,21 @@ async fn schedule(state: State, source: Source, mut shutdown: watch::Receiver<bo
         let succeeded = result.is_ok();
         failures = if succeeded { 0 } else { (failures + 1).min(6) };
         let jitter = rand::random_range(0..=(source.refresh_interval(failures) / 10));
-        let next = source.next_refresh(started, Utc::now(), failures)
-            + chrono::Duration::seconds(jitter as i64);
+        let now = Utc::now();
+        let mut next =
+            source.next_refresh(started, now, failures) + chrono::Duration::seconds(jitter as i64);
+        if !succeeded {
+            let observed = state
+                .snapshots
+                .read()
+                .await
+                .get(&source.id)
+                .map(|published| published.snapshot.observed_at);
+            if let Some(observed) = observed {
+                let expires = observed + chrono::Duration::seconds(source.max_age_seconds as i64);
+                next = source.retry_before_expiry(next, now, expires);
+            }
+        }
         state.store.schedule(&source.id, next)?;
         let mut statuses = state.status.write().await;
         let status = statuses.get_mut(&source.id).unwrap();

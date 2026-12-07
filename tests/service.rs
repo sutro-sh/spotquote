@@ -965,6 +965,37 @@ fn successful_collections_keep_a_steady_cadence_from_their_start() {
     assert_eq!(source.lapse_free_max_age(), 1980 + 240);
 }
 
+#[test]
+fn a_failed_collection_retries_before_the_current_quotes_expire() {
+    let mut source = Fixture::new().config.sources[0].clone();
+    let seconds = |n: i64| chrono::Duration::seconds(n);
+    let jittered =
+        |retry: chrono::DateTime<Utc>, interval: u64| retry + seconds((interval / 10) as i64);
+    // A half-hourly source with hour-long quotes: the last generation was
+    // observed at `observed`, and the next collection failed after 20 s.
+    source.refresh_seconds = 1800;
+    source.max_age_seconds = 3600;
+    source.deadline_seconds = 240;
+    let observed = Utc::now();
+    let expires = observed + seconds(3600);
+    let (started, finished) = (observed + seconds(1800), observed + seconds(1820));
+    let backoff = jittered(
+        source.next_refresh(started, finished, 1),
+        source.refresh_interval(1),
+    );
+    assert!(backoff > expires);
+    let retry = source.retry_before_expiry(backoff, finished, expires);
+    // A retry that runs to its deadline still publishes by the expiry.
+    assert_eq!(retry, expires - seconds(240));
+    // A backoff that already leaves room is kept.
+    let soon = finished + seconds(600);
+    assert_eq!(source.retry_before_expiry(soon, finished, expires), soon);
+    // Once there is no room left, backoff applies, so a failing source is not
+    // retried in a loop.
+    let late = expires - seconds(100);
+    assert_eq!(source.retry_before_expiry(backoff, late, expires), backoff);
+}
+
 fn parse_config(sources: Value) -> Config {
     serde_json::from_value(json!({
         "listen": "127.0.0.1:0",

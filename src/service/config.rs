@@ -203,6 +203,25 @@ impl Source {
         base + chrono::Duration::seconds(self.refresh_interval(failures) as i64)
     }
 
+    /// Brings a failed collection's retry forward when backoff would let the
+    /// current quotes expire first: it then starts early enough that a
+    /// collection running to its deadline still publishes before they expire.
+    /// Once that time has passed, backoff applies unchanged, so this adds at
+    /// most one attempt per generation.
+    pub fn retry_before_expiry(
+        &self,
+        retry: DateTime<Utc>,
+        now: DateTime<Utc>,
+        expires: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let latest = expires - chrono::Duration::seconds(self.deadline_seconds as i64);
+        if latest > now {
+            retry.min(latest)
+        } else {
+            retry
+        }
+    }
+
     /// The shortest quote lifetime that outlasts the gap between publishes
     /// while collections succeed. A collection starts one refresh interval
     /// (plus up to 10% jitter) after the previous one started, or when that one
