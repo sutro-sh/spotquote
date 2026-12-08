@@ -64,13 +64,28 @@ impl Context {
 
     async fn record_failure(&self, scope: &str, error: &anyhow::Error) -> Result<()> {
         self.errors.fetch_add(1, Ordering::Relaxed);
-        let result = self
-            .emit("error", scope, "", json!({"message":error.to_string()}))
-            .await;
+        let mut data = json!({"message":error.to_string()});
+        if error.downcast_ref::<InventoryUnreadable>().is_some() {
+            data["inventory_unreadable"] = true.into();
+        }
+        let result = self.emit("error", scope, "", data).await;
         self.abort.send_replace(true);
         result
     }
 }
+
+/// Usable-only mode can't read the machine lists that show what the account can
+/// launch, such as without an Azure login or a permission. spotquote writes the
+/// message, which says how to fix it and never quotes a provider response, so
+/// `serve` logs it.
+#[derive(Debug)]
+pub struct InventoryUnreadable(pub String);
+impl std::fmt::Display for InventoryUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for InventoryUnreadable {}
 
 #[async_trait]
 pub trait Provider: Send + Sync {

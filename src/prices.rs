@@ -1,9 +1,10 @@
 //! Normalize one completed GPU run into per-machine USD/hour rows. AWS, Azure and
 //! Nebius reuse the service's normalization; GCP prices every GPU machine type its
 //! inventory lists from the same CPU, RAM, GPU and bundled Local SSD rates as the
-//! SkyPilot export. Each cloud's own inventory decides which priced machines it
-//! offers in each region.
+//! SkyPilot export. In usable-only mode, each cloud's own machine lists, read with the
+//! caller's account, decide which priced machines it returns.
 use crate::{
+    InventoryUnreadable,
     gpu::{self, GpuSelector},
     model::Event,
     normalize::{self, GcpFamily, GcpMachine, gcp_machine_price},
@@ -14,10 +15,10 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-const FIELDS: [&str; 14] = [
+const FIELDS: [&str; 13] = [
     "provider",
     "region",
     "zone",
@@ -29,7 +30,6 @@ const FIELDS: [&str; 14] = [
     "spot",
     "usd_per_hour",
     "usd_per_gpu_hour",
-    "inventory_seen",
     "observed_at",
     "excludes",
 ];
@@ -54,6 +54,10 @@ pub struct Query {
     /// Drop rows the table would print identically, such as one quote in two
     /// Nebius projects, before counting and limiting.
     pub distinct_table_lines: bool,
+    /// Return every priced row, without checking which machines the account can
+    /// use where. GCP rows are still checked: their machine shapes come from
+    /// GCP's machine type list.
+    pub price_list_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,11 +74,6 @@ pub struct Row {
     pub spot: bool,
     pub usd_per_hour: Decimal,
     pub usd_per_gpu_hour: Decimal,
-    /// spotquote saw the cloud's list of machines it sells in this region, and
-    /// this machine was on it. False when the caller's account cannot read that
-    /// list, such as for an AWS region it has not enabled. Machines the list
-    /// excludes are dropped, so false never means the cloud doesn't sell it there.
-    pub inventory_seen: bool,
     pub observed_at: DateTime<Utc>,
     pub excludes: Vec<String>,
 }
@@ -88,31 +87,77 @@ pub struct Prices {
     pub excluded: BTreeMap<String, usize>,
 }
 
-/// Where a cloud's inventory, as the caller's account sees it, lists each machine.
+/// Why usable-only mode leaves out a priced machine: the region's machine list, read
+/// with the caller's account, doesn't include it.
+pub(crate) const NOT_SOLD_IN_REGION: &str = "not_sold_in_region";
+/// Why usable-only mode leaves out a priced machine: the account can't read the
+/// region's machine list, or the list says the account can't use the machine there.
+pub(crate) const NOT_USABLE_BY_ACCOUNT: &str = "not_usable_by_account";
+
+/// What a cloud's machine lists, read with the caller's account, say about where
+/// the account can launch each machine.
 #[derive(Default)]
 pub(crate) struct Inventory {
-    /// Regions whose inventory the account could read, lowercase.
-    visible: HashSet<String>,
-    /// Lowercase (machine, region) pairs the inventory lists.
-    offered: HashSet<(String, String)>,
+    /// Regions, and GCP zones, whose list the account could read. Lowercase.
+    readable: HashSet<String>,
+    /// Lowercase (machine, region or GCP zone) pairs a list includes, and
+    /// whether the account may use the machine there.
+    listed: HashMap<(String, String), bool>,
 }
 impl Inventory {
-    /// `None` when the inventory shows the region without the machine: the cloud
-    /// does not offer it there. Otherwise whether the inventory was seen to list it.
-    pub(crate) fn seen(&self, machine: &str, region: &str) -> Option<bool> {
-        let key = (machine.to_ascii_lowercase(), region.to_ascii_lowercase());
-        if self.offered.contains(&key) {
-            Some(true)
-        } else if self.visible.contains(&key.1) {
-            None
-        } else {
-            Some(false)
+    fn list(&mut self, machine: &str, place: &str, usable: bool) {
+        let key = (machine.to_ascii_lowercase(), place.to_ascii_lowercase());
+        *self.listed.entry(key).or_default() |= usable;
+    }
+    /// `None` when the account can launch the machine in `place`, a region or a
+    /// GCP zone. Otherwise why usable-only mode leaves it out.
+    pub(crate) fn check(&self, machine: &str, place: &str) -> Option<&'static str> {
+        let key = (machine.to_ascii_lowercase(), place.to_ascii_lowercase());
+        match self.listed.get(&key) {
+            Some(true) => None,
+            Some(false) => Some(NOT_USABLE_BY_ACCOUNT),
+            None if self.readable.contains(&key.1) => Some(NOT_SOLD_IN_REGION),
+            None => Some(NOT_USABLE_BY_ACCOUNT),
         }
+    }
+    /// Fails when priced machines were left out because no region's list was
+    /// readable. Usable-only mode would otherwise return nothing, silently.
+    pub(crate) fn ensure_readable(
+        &self,
+        cloud: &str,
+        excluded: &BTreeMap<String, usize>,
+    ) -> Result<()> {
+        if self.readable.is_empty() && excluded.contains_key(NOT_USABLE_BY_ACCOUNT) {
+            return Err(unreadable(cloud).into());
+        }
+        Ok(())
     }
 }
 
-/// `None` for Nebius, which quotes only the platforms each project's region lists.
-/// Without inventory pages, no region is visible.
+/// No region's machine list was readable with the caller's account.
+fn unreadable(cloud: &str) -> InventoryUnreadable {
+    let price_list = "or use price-list mode (--price-list-only, or price_list_only on a serve \
+                      source)";
+    let fix = match cloud {
+        "aws" => format!(
+            "enable at least one of the regions and allow ec2:DescribeInstanceTypeOfferings, \
+             {price_list}"
+        ),
+        "azure" => {
+            format!("use a subscription that can use VM sizes in the priced regions, {price_list}")
+        }
+        _ => "enable the Compute Engine API and allow compute.machineTypes.list in the project; \
+              a serve source with gcp_machines can set price_list_only instead"
+            .into(),
+    };
+    InventoryUnreadable(format!(
+        "{cloud}: no region's machine list was readable with these credentials, so no price \
+         can be confirmed as usable. To fix it, {fix}."
+    ))
+}
+
+/// The machine lists of a usable-only run. `None` for Nebius, which quotes only
+/// the platforms each project's region lists.
 pub(crate) fn inventory(cloud: &str, events: &[Event]) -> Result<Option<Inventory>> {
     let mut inventory = Inventory::default();
     for e in events {
@@ -120,51 +165,61 @@ pub(crate) fn inventory(cloud: &str, events: &[Event]) -> Result<Option<Inventor
             ("gcp", "machine_type_page") => {
                 // Keyed by every zone the project can see, with or without a match.
                 for (scope, listing) in e.data["items"].as_object().into_iter().flatten() {
-                    let Some((region, _)) = scope
+                    let Some((zone, region)) = scope
                         .strip_prefix("zones/")
-                        .and_then(|zone| zone.rsplit_once('-'))
+                        .and_then(|zone| Some((zone, zone.rsplit_once('-')?.0)))
                     else {
                         continue;
                     };
-                    inventory.visible.insert(region.to_ascii_lowercase());
+                    inventory.readable.insert(region.to_ascii_lowercase());
+                    inventory.readable.insert(zone.to_ascii_lowercase());
                     for machine in listing["machineTypes"].as_array().into_iter().flatten() {
-                        inventory.offered.insert((
-                            normalize::text(machine, "name").to_ascii_lowercase(),
-                            region.to_ascii_lowercase(),
-                        ));
+                        let name = normalize::text(machine, "name");
+                        inventory.list(name, region, true);
+                        inventory.list(name, zone, true);
                     }
                 }
             }
             ("azure", "resource_sku_page") => {
-                // A region where the subscription can use no VM size may list
-                // only part of what Azure offers there.
+                // A region where the subscription can use no VM size is not
+                // readable for this account.
                 if e.data["unrestricted_virtual_machine_skus"]
                     .as_u64()
                     .unwrap_or(0)
                     > 0
                 {
-                    inventory.visible.insert(e.scope.to_ascii_lowercase());
+                    inventory.readable.insert(e.scope.to_ascii_lowercase());
                 }
-                // Restrictions for this subscription are ignored: other
-                // subscriptions may be allowed to use the size.
                 for sku in e.data["value"].as_array().into_iter().flatten() {
                     for location in sku["locations"].as_array().into_iter().flatten() {
-                        inventory.offered.insert((
-                            normalize::text(sku, "name").to_ascii_lowercase(),
-                            location.as_str().unwrap_or("").to_ascii_lowercase(),
-                        ));
+                        let location = location.as_str().unwrap_or("");
+                        // This subscription can't use the size in that region.
+                        let restricted =
+                            sku["restrictions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|r| {
+                                    r["type"] == "Location"
+                                        && r["values"].as_array().is_none_or(|places| {
+                                            places.iter().any(|p| {
+                                                p.as_str().is_some_and(|p| {
+                                                    p.eq_ignore_ascii_case(location)
+                                                })
+                                            })
+                                        })
+                                });
+                        inventory.list(normalize::text(sku, "name"), location, !restricted);
                     }
                 }
             }
             ("aws", "instance_type_offering_page") => {
-                inventory.visible.insert(e.scope.to_ascii_lowercase());
+                inventory.readable.insert(e.scope.to_ascii_lowercase());
                 for machine in crate::providers::aws::xml_values(
                     normalize::text(&e.data, "xml"),
                     "instanceType",
                 )? {
-                    inventory
-                        .offered
-                        .insert((machine.to_ascii_lowercase(), e.scope.to_ascii_lowercase()));
+                    inventory.list(&machine, &e.scope, true);
                 }
             }
             _ => continue,
@@ -181,16 +236,15 @@ pub(crate) struct GcpOffer<'a> {
     pub(crate) region: &'a str,
     pub(crate) spot: bool,
     pub(crate) usd_per_hour: Decimal,
-    pub(crate) inventory_seen: bool,
-    /// The region's zones whose inventory lists the machine; none when the
-    /// project can't see the region.
+    /// The region's zones whose list includes the machine.
     pub(crate) zones: BTreeSet<&'a str>,
 }
 
 /// Prices every GPU machine type GCP's inventory lists, in each region with a
 /// standard rate for its GPU, from the same CPU, RAM, GPU and bundled Local SSD
-/// rates as the SkyPilot export. `regions` narrows the regions; empty means all.
-/// `excluded` counts what can't be priced, by reason.
+/// rates as the SkyPilot export, and keeps those the project can launch there.
+/// `regions` narrows the regions; empty means all. `excluded` counts what is
+/// left out, by reason.
 pub(crate) fn gcp_offers<'a>(
     events: &'a [Event],
     selectors: &[GpuSelector],
@@ -199,6 +253,11 @@ pub(crate) fn gcp_offers<'a>(
     excluded: &mut BTreeMap<String, usize>,
 ) -> Result<Vec<GcpOffer<'a>>> {
     let inventory = inventory("gcp", events)?.unwrap_or_default();
+    // The machine types come from the list, so without a readable zone there
+    // would be nothing to price.
+    if inventory.readable.is_empty() {
+        return Err(unreadable("gcp").into());
+    }
     // The inventory lists each machine type once per zone.
     let mut machines = BTreeMap::new();
     let mut zones: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
@@ -299,9 +358,10 @@ pub(crate) fn gcp_offers<'a>(
                 .filter(|r| regions.is_empty() || regions.iter().any(|wanted| wanted == r))
                 .collect();
             for region in priced {
-                let Some(seen) = inventory.seen(name, region) else {
+                if let Some(reason) = inventory.check(name, region) {
+                    *excluded.entry(reason.into()).or_insert(0) += 1;
                     continue;
-                };
+                }
                 let Some(price) = gcp_machine_price(events, &spec, region, market) else {
                     *excluded
                         .entry("missing_or_ambiguous_price".into())
@@ -315,7 +375,6 @@ pub(crate) fn gcp_offers<'a>(
                     region,
                     spot: market,
                     usd_per_hour: price,
-                    inventory_seen: seen,
                     zones: zones.get(&(name, region)).cloned().unwrap_or_default(),
                 });
             }
@@ -355,9 +414,10 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
             && !cloud_events.iter().any(|e| {
                 e.kind == "retail_page" && e.data["Items"].as_array().is_some_and(|i| !i.is_empty())
             });
-        // These runs always list an inventory; a missing one is a bug, not "unseen".
+        // Usable runs, and GCP in every run, list an inventory; a missing one is a bug.
         ensure!(
-            no_azure_prices
+            (query.price_list_only && cloud != "gcp")
+                || no_azure_prices
                 || !matches!(cloud, "gcp" | "azure")
                 || cloud_events.iter().any(|e| {
                     matches!(e.kind.as_str(), "machine_type_page" | "resource_sku_page")
@@ -385,7 +445,6 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
                     spot: offer.spot,
                     usd_per_hour: offer.usd_per_hour,
                     usd_per_gpu_hour: offer.usd_per_hour / Decimal::from(offer.gpu_count),
-                    inventory_seen: offer.inventory_seen,
                     observed_at: started,
                     excludes: ["additional_disks", "network", "ip_addresses"]
                         .map(String::from)
@@ -417,6 +476,7 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
             "provider": cloud,
             "types": types,
             "projects": projects,
+            "price_list_only": query.price_list_only,
         }))?;
         let normalized = offering::build(&source, &cloud_events, started)?;
         for (reason, count) in normalized.excluded {
@@ -434,7 +494,6 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
             spot: o.key.spot,
             usd_per_hour: o.usd_per_hour,
             usd_per_gpu_hour: o.usd_per_hour / Decimal::from(o.key.gpu_count),
-            inventory_seen: o.inventory_seen,
             observed_at: o.observed_at,
             excludes: o.excluded,
         }));
@@ -471,7 +530,7 @@ pub fn build(events: &[Event], query: &Query, started: DateTime<Utc>) -> Result<
 }
 
 /// A row as the table prints it: no Nebius project, prices rounded to four places.
-fn table_cells(r: &Row) -> [String; 10] {
+fn table_cells(r: &Row) -> [String; 9] {
     [
         r.provider.clone(),
         r.region.clone(),
@@ -482,7 +541,6 @@ fn table_cells(r: &Row) -> [String; 10] {
         if r.spot { "spot" } else { "on-demand" }.into(),
         format!("{:.4}", r.usd_per_hour.round_dp(4)),
         format!("{:.4}", r.usd_per_gpu_hour.round_dp(4)),
-        if r.inventory_seen { "seen" } else { "unseen" }.into(),
     ]
 }
 
@@ -526,12 +584,11 @@ pub async fn write(rows: &[Row], format: Format, mut out: impl AsyncWrite + Unpi
                 "MARKET",
                 "USD/HOUR",
                 "USD/GPU-HOUR",
-                "INVENTORY",
             ];
-            let lines: Vec<[String; 10]> = std::iter::once(header.map(String::from))
+            let lines: Vec<[String; 9]> = std::iter::once(header.map(String::from))
                 .chain(rows.iter().map(table_cells))
                 .collect();
-            let mut widths = [0; 10];
+            let mut widths = [0; 9];
             for line in &lines {
                 for (width, cell) in widths.iter_mut().zip(line) {
                     *width = (*width).max(cell.len());

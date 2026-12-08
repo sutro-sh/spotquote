@@ -1,4 +1,4 @@
-use crate::{Context, Provider};
+use crate::{Context, InventoryUnreadable, Provider};
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 
 pub struct Azure {
-    /// Also list where each priced VM size is offered (`prices` does), which
-    /// needs an Azure login. Retail prices alone need no credentials.
+    /// Also list which priced VM sizes the subscription can use in each region
+    /// (usable-only mode), which needs an Azure login. Retail prices alone need no
+    /// credentials.
     pub inventory: Option<Account>,
 }
 pub struct Account {
@@ -15,9 +16,6 @@ pub struct Account {
     pub cli: String,
     /// [default: the Azure CLI's current subscription]
     pub subscription: Option<String>,
-    /// Without a login, list nothing instead of failing. Retail prices alone
-    /// need no credentials, so a service source keeps working without one.
-    pub login_optional: bool,
 }
 #[async_trait]
 impl Provider for Azure {
@@ -25,6 +23,11 @@ impl Provider for Azure {
         "azure"
     }
     async fn fetch(&self, ctx: Context) -> Result<()> {
+        // Before the slow retail pages, so a missing login fails at once.
+        let login = match &self.inventory {
+            Some(account) => Some(login(account).await?),
+            None => None,
+        };
         let mut url = reqwest::Url::parse("https://prices.azure.com/api/retail/prices")?;
         url.query_pairs_mut()
             .append_pair(
@@ -55,21 +58,23 @@ impl Provider for Azure {
             self.inventory.is_some(),
         )
         .await?;
-        if let Some(account) = &self.inventory
-            && let Err(error) = resource_skus(&ctx, account, &items).await
+        if let Some((token, subscription)) = &login
+            && let Err(error) = resource_skus(&ctx, token, subscription, &items).await
         {
-            ctx.failure("resource-skus", &error).await?;
+            let error = InventoryUnreadable(format!(
+                "Azure Resource SKUs list failed: {error}. Usable-only mode needs read access to \
+                 the subscription (Microsoft.Compute/skus/read, which Reader includes); grant \
+                 it, or use price-list mode (--price-list-only, or price_list_only on a serve \
+                 source)."
+            ));
+            ctx.failure("resource-skus", &error.into()).await?;
         }
         Ok(())
     }
 }
 
-/// Lists where each priced VM size is offered, region by region, from the Resource
-/// SKUs API. Sizes that are restricted for this subscription still count as
-/// offered: another subscription may be allowed to use them. A region where the
-/// subscription can use no VM size at all, such as a restricted-access or
-/// government region, cannot be checked: its list may be incomplete.
-async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Result<()> {
+/// The Azure CLI's management token and subscription ID.
+async fn login(account: &Account) -> Result<(String, String)> {
     let mut args = vec![
         "account",
         "get-access-token",
@@ -81,10 +86,14 @@ async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Res
     if let Some(subscription) = &account.subscription {
         args.extend(["--subscription", subscription]);
     }
-    let login = match super::command(&account.cli, &args).await {
-        Ok(login) => login,
-        Err(_) if account.login_optional => return Ok(()),
-        Err(_) => anyhow::bail!("Azure login unavailable; run `az login`"),
+    let Ok(login) = super::command(&account.cli, &args).await else {
+        return Err(InventoryUnreadable(
+            "Azure login unavailable, so spotquote can't read which VM sizes your \
+             subscription can use. Run `az login`, or use price-list mode \
+             (--price-list-only, or price_list_only on a serve source)."
+                .into(),
+        )
+        .into());
     };
     let login: Value = serde_json::from_str(&login)
         .map_err(|_| anyhow::anyhow!("Azure CLI returned an unexpected token response"))?;
@@ -95,6 +104,19 @@ async fn resource_skus(ctx: &Context, account: &Account, items: &[Value]) -> Res
         .as_str()
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
         .ok_or_else(|| anyhow::anyhow!("Azure CLI returned no subscription"))?;
+    Ok((token.into(), subscription.into()))
+}
+
+/// Lists, region by region, which priced VM sizes Azure offers and whether this
+/// subscription can use them, from the Resource SKUs API. A region where the
+/// subscription can use no VM size at all, such as a restricted-access or
+/// government region, is not usable by this account.
+async fn resource_skus(
+    ctx: &Context,
+    token: &str,
+    subscription: &str,
+    items: &[Value],
+) -> Result<()> {
     let sizes: HashSet<String> = items
         .iter()
         .filter_map(|item| item["armSkuName"].as_str())

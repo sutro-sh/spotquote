@@ -136,10 +136,10 @@ prices can be collected less often, with a longer lifetime:
 - Within a scope, each provider market belongs to exactly one source. Two
   sources that both cover a provider's spot or on-demand prices are rejected.
 - AWS collects spot prices from EC2 and on-demand prices from the Pricing API,
-  so a single-market AWS source skips the other half of the price requests. Both
-  read EC2 instance type offerings (see [Inventory](#inventory)). For other
-  providers, a single-market source collects the same data and keeps only its
-  market's rows.
+  so a single-market AWS source skips the other half of the price requests. In
+  usable-only mode, both read EC2 instance type offerings (see
+  [Inventory](#inventory)). For other providers, a single-market source collects
+  the same data and keeps only its market's rows.
 - Omitting `market` means `both`. Existing sources keep their identity and
   published generations.
 
@@ -179,26 +179,51 @@ appear.
 
 ### Inventory
 
-An offering appears only where the cloud says it sells that machine in that
-region, as in `spotquote prices`:
+Each source runs in one of two modes. Usable-only mode is the default.
 
-- AWS: EC2 instance type offerings in each region the account has enabled, for
-  spot and on-demand sources alike. An on-demand-only source needs
-  `ec2:DescribeInstanceTypeOfferings` and `ec2:DescribeInstanceTypes`.
-- Azure: the Resource SKUs list for each priced region. It needs an Azure CLI
-  login; `credential_helper` names the CLI, `az` by default. Without a login,
-  the source serves its retail prices as before, all with `inventory_seen:
-  false`.
-- GCP: Compute Engine machine types per zone, for a source without
-  `gcp_machines`. Offerings from explicit `gcp_machines` are not checked, so
-  their `inventory_seen` is false.
-- Nebius quotes only what each project's region offers.
+**Usable-only mode.** An offering appears only if the cloud's own machine list, read
+with the source's credentials, says your account can launch that machine there.
+Quotas and free capacity aren't checked. spotquote drops every other priced
+machine and counts it in the source's exclusions in
+[`/v1/status`](#get-v1status), by reason:
 
-`inventory_seen` is true when spotquote saw the cloud's list of machines it
-sells in that region and the machine was on it, and false when it couldn't read
-that list (machines the list excludes are dropped, so false never means "not
-sold there"). Account limits don't hide offerings: a VM size Azure blocks for
-your subscription still appears. Quotas and free capacity aren't checked.
+- `not_sold_in_region`: spotquote read the region's machine list, and the
+  machine isn't on it.
+- `not_usable_by_account`: your account can't read the region's machine list,
+  or the list says your account can't use the machine there. This covers AWS
+  regions you haven't enabled, GCP zones your project can't see, Azure regions
+  where your subscription can use no VM size, and Azure sizes restricted for your
+  subscription in that region.
+
+What usable-only mode reads, and the permissions it needs:
+
+| Provider | Machine list | Needs |
+| --- | --- | --- |
+| AWS | EC2 instance type offerings in each enabled region. | `ec2:DescribeInstanceTypeOfferings` and `ec2:DescribeInstanceTypes`. |
+| Azure | The Resource SKUs list of each priced region. | An Azure CLI login with read access to the subscription. `credential_helper` names the CLI, `az` by default. |
+| GCP | Compute Engine machine types per zone, also for `gcp_machines`. | The Compute Engine API enabled in `gcp_project`, or the credential's project, and `compute.machineTypes.list`. Compute Viewer includes it. |
+
+If spotquote can't read the machine lists at all, the collection fails. It never
+serves an empty or unchecked result instead. This happens, for example, without
+an Azure login, without one of the permissions above, or when no region's list
+is readable. The source's `last_error` in `/v1/status` is then
+`inventory_unreadable`, and the service log says how to fix it: grant the
+permission or log in, or set `price_list_only`.
+
+**Price-list mode.** Set `"price_list_only": true` on a source. spotquote then
+reads no machine lists. It serves every machine the pricing APIs return, and
+needs only pricing credentials. This includes machines a cloud prices in regions
+where it doesn't sell them, and machines your account can't launch.
+
+- A GCP source in price-list mode needs `gcp_machines`, because GCP's price list
+  has no machine shapes.
+- An AWS source asks for the spot prices of every instance type of its GPU
+  selectors, in each enabled region.
+
+Nebius has no modes. It quotes only what each project's region offers.
+
+Changing a source's mode, like any other configuration change, invalidates its
+published generation.
 
 ## Configuration
 
@@ -212,12 +237,14 @@ A minimal `service.json`:
   "sources": [
     {"id": "default-aws", "scope": "default", "provider": "aws", "types": ["H100:1"], "regions": ["us-east-2", "eu-north-1"]},
     {"id": "default-gcp", "scope": "default", "provider": "gcp", "types": ["H100:8"], "regions": ["us-central1", "us-east4"]},
-    {"id": "public-azure", "scope": "default", "provider": "azure", "types": ["H100:1"]}
+    {"id": "public-azure", "scope": "default", "provider": "azure", "types": ["H100:1"], "price_list_only": true}
   ]
 }
 ```
 
-Review each source's GPU selectors and regions before you start the service.
+Review each source's GPU selectors and regions before you start the service. The
+container image has no Azure CLI, so this Azure source uses
+[price-list mode](#inventory).
 
 ### GCP sources
 
@@ -226,11 +253,12 @@ every region when `regions` is omitted. It reads the machine types from the
 Compute Engine API of `gcp_project`, or of the credential's project when that is
 omitted. That project needs the API enabled and `compute.machineTypes.list`,
 which Compute Viewer includes. Each offering is keyed by a zone that lists the
-machine. In a region the project can't see, there is one offering with
-`zone: null`, and `inventory_seen` is false.
+machine.
 
 A source can list `gcp_machines` instead: exact machines, their zones and the
-billing components that make up each price. It then reads no machine types.
+billing components that make up each price. In usable-only mode, spotquote reads the
+machine types of those machines and serves only the zones that list them. With
+`price_list_only`, it reads no machine types.
 
 ### Scopes
 
@@ -259,7 +287,7 @@ Credentials renew at the start of each fetch.
 | AWS | A bundled credential-chain helper. Use the EC2 instance role, or a mounted AWS config via `AWS_CONFIG_FILE`. |
 | GCP | Application Default Credentials, or the mounted service-account JSON file. |
 | Nebius | The normal service-account JSON. A bundled SDK helper obtains a fresh token. |
-| Azure | None for prices, which are public. The image has no Azure CLI, so its Azure offerings skip the [inventory](#inventory) check. |
+| Azure | None for prices, which are public. The image has no Azure CLI, so an Azure source needs `price_list_only` (see [Inventory](#inventory)). Without it, its collections fail. |
 
 - For AWS, collect with the same AWS account that launches your GPU workers. A
   zone name can identify different physical availability zones in different
@@ -325,7 +353,7 @@ A 5,000-key quote response shrinks about tenfold.
 - Filters: provider, region and spot, in addition to GPU model and count.
 - Paging: `offset` and `limit` (maximum 5000).
 - Optional `include_stale=true` also returns stale rows.
-- Each offering has `inventory_seen`. See [Inventory](#inventory).
+- Which offerings a source serves depends on its mode. See [Inventory](#inventory).
 - Responses include generation IDs. Restart paging if the generations change
   between pages.
 
@@ -338,8 +366,8 @@ A 5,000-key quote response shrinks about tenfold.
 - At most 5,000 exact keys per request, in a body of at most 4 MiB, so one
   request can price a large candidate ranking. A GCP key, the largest, is about
   600 bytes.
-- Each result echoes its key. It has either a fresh quote, with
-  `inventory_seen`, or a reason: `not_found`, `stale` or `ambiguous`.
+- Each result echoes its key. It has either a fresh quote or a reason:
+  `not_found`, `stale` or `ambiguous`.
 - A key contains provider, region, zone, machine_type, GPU count, spot flag,
   project ID, and the GCP component list when applicable.
 - A GCP key's zone and `gcp_price_components` must equal the offering's.
@@ -350,6 +378,11 @@ A 5,000-key quote response shrinks about tenfold.
 
 Returns refresh state, last success, next attempt, snapshot ID, fresh offering
 count and exclusions, for each source in the scope.
+
+- Exclusions count the priced machines a source left out, by reason, such as
+  `not_sold_in_region` and `not_usable_by_account` (see [Inventory](#inventory)).
+- `last_error` is `inventory_unreadable` when usable-only mode couldn't read the
+  machine lists, and `refresh_failed` for any other failure.
 
 ### `GET /metrics`
 

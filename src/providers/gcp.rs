@@ -1,4 +1,4 @@
-use crate::{Context, Provider};
+use crate::{Context, InventoryUnreadable, Provider};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use gcp_auth::TokenProvider;
@@ -6,9 +6,11 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 pub struct Gcp {
     pub credentials: Option<PathBuf>,
-    /// Also list where each machine type is offered (`prices` does). This needs
+    /// Also list where each machine type is offered (usable-only mode). This needs
     /// the Compute Engine API; the price catalog alone needs only billing access.
     pub inventory: bool,
+    /// List only these machine types [default: every A and G family type].
+    pub machine_types: Vec<String>,
     /// The project whose Compute Engine API lists machine types [default: the credential's].
     pub project: Option<String>,
 }
@@ -79,7 +81,13 @@ impl Provider for Gcp {
             }
         }
         if self.inventory
-            && let Err(error) = machine_types(&ctx, auth.as_ref(), self.project.as_deref()).await
+            && let Err(error) = machine_types(
+                &ctx,
+                auth.as_ref(),
+                &self.machine_types,
+                self.project.as_deref(),
+            )
+            .await
         {
             ctx.failure("compute", &error).await?;
         }
@@ -88,12 +96,14 @@ impl Provider for Gcp {
 }
 
 /// Lists the zones that offer each machine type of the accelerator-optimized (A)
-/// and graphics (G) families, which hold every GPU machine type. The aggregated
-/// list names every zone the project can see, including zones without a match, so
-/// a visible zone that lacks a machine type is evidence that GCP does not offer it there.
+/// and graphics (G) families, which hold every GPU machine type, or only `names`.
+/// The aggregated list names every zone the project can see, including zones
+/// without a match, so a visible zone that lacks a machine type is evidence that
+/// GCP does not offer it there.
 async fn machine_types(
     ctx: &Context,
     auth: &dyn TokenProvider,
+    names: &[String],
     project: Option<&str>,
 ) -> Result<()> {
     let project = match project {
@@ -102,8 +112,10 @@ async fn machine_types(
             .project_id()
             .await
             .map_err(|_| {
-                anyhow::anyhow!(
-                    "GCP project unknown; pass --gcp-project or set gcp_project in the config"
+                InventoryUnreadable(
+                    "GCP project unknown, so spotquote can't list machine types. Pass \
+                     --gcp-project or set gcp_project in the config."
+                        .into(),
                 )
             })?
             .to_string(),
@@ -118,6 +130,22 @@ async fn machine_types(
     let base = format!(
         "https://compute.googleapis.com/compute/v1/projects/{project}/aggregated/machineTypes"
     );
+    anyhow::ensure!(
+        names
+            .iter()
+            .flat_map(|name| name.bytes())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "invalid GCP machine type"
+    );
+    let filter = if names.is_empty() {
+        r#"name eq "(a[0-9]+x?|g[0-9]+)-.*""#.to_owned()
+    } else {
+        let names: std::collections::BTreeSet<_> = names.iter().map(String::as_str).collect();
+        format!(
+            r#"name eq "({})""#,
+            names.into_iter().collect::<Vec<_>>().join("|")
+        )
+    };
     let mut cursor = String::new();
     let mut seen = HashSet::new();
     loop {
@@ -131,7 +159,7 @@ async fn machine_types(
             .map_err(|_| anyhow::anyhow!("GCP token acquisition failed"))?;
         let mut url = reqwest::Url::parse(&base)?;
         url.query_pairs_mut()
-            .append_pair("filter", r#"name eq "(a[0-9]+x?|g[0-9]+)-.*""#)
+            .append_pair("filter", &filter)
             .append_pair("maxResults", "500")
             .append_pair("pageToken", &cursor);
         let page = ctx
@@ -139,10 +167,12 @@ async fn machine_types(
             .json(url.as_str(), Some(token.as_str()))
             .await
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "GCP Compute Engine API: {error}; enable the API in the project and \
-                     grant compute.machineTypes.list"
-                )
+                InventoryUnreadable(format!(
+                    "GCP Compute Engine API: {error}. Usable-only mode needs the API enabled in \
+                     the project and compute.machineTypes.list (Compute Viewer includes it); \
+                     grant it. A serve source with gcp_machines can set price_list_only \
+                     instead."
+                ))
             })?;
         if !page["items"].is_object() {
             bail!("GCP machine type page missing items");

@@ -4,6 +4,6 @@
   "clients": [{"token_file": "/run/catalog/client.token", "scopes": ["sutro"]}],
   "sources": [
     {"id": "sutro-aws", "scope": "sutro", "provider": "aws", "types": ["H100:1"], "regions": ["us-east-2", "eu-north-1"]},
-    {"id": "public-azure", "scope": "sutro", "provider": "azure", "types": ["H100:1"]}
+    {"id": "public-azure", "scope": "sutro", "provider": "azure", "types": ["H100:1"], "price_list_only": true}
   ]
 }

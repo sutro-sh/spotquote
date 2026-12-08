@@ -4,7 +4,7 @@ pub mod offering;
 pub mod store;
 
 use crate::{
-    CatalogService, Provider,
+    CatalogService, InventoryUnreadable, Provider,
     http::Http,
     model::{Event, Selection},
 };
@@ -219,10 +219,17 @@ pub async fn refresh(state: &State, source: &Source, provider: Arc<dyn Provider>
         ),
         collect
     )?;
-    ensure!(
-        outcomes.len() == 1 && outcomes[0].status == "complete",
-        "provider collection incomplete"
-    );
+    if !(outcomes.len() == 1 && outcomes[0].status == "complete") {
+        // Only spotquote's own advice on reading the machine lists is passed on.
+        if let Some(message) = events
+            .iter()
+            .find(|e| e.kind == "error" && e.data["inventory_unreadable"] == true)
+            .and_then(|e| e.data["message"].as_str())
+        {
+            return Err(InventoryUnreadable(message.into()).into());
+        }
+        anyhow::bail!("provider collection incomplete");
+    }
     // Normalizing, indexing and the SQLite write run off the async workers that
     // serve requests. The lock is held only to swap in the result.
     let (store, owned) = (state.store.clone(), source.clone());
@@ -273,6 +280,11 @@ async fn schedule(state: State, source: Source, mut shutdown: watch::Receiver<bo
             result = refresh(&state, &source, source.provider()) => result,
             _ = shutdown.changed() => return Ok(())
         };
+        let unreadable = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<InventoryUnreadable>())
+            .map(ToString::to_string);
         let succeeded = result.is_ok();
         failures = if succeeded { 0 } else { (failures + 1).min(6) };
         let jitter = rand::random_range(0..=(source.refresh_interval(failures) / 10));
@@ -299,6 +311,10 @@ async fn schedule(state: State, source: Source, mut shutdown: watch::Receiver<bo
         if succeeded {
             status.last_success = Some(Utc::now());
             status.last_error = None;
+        } else if let Some(fix) = unreadable {
+            // spotquote wrote this message; it says how to fix the source.
+            status.last_error = Some("inventory_unreadable".into());
+            eprintln!("catalog source={} inventory_unreadable: {fix}", source.id);
         } else {
             // Provider errors are deliberately not echoed: source data and credentials stay private.
             status.last_error = Some("refresh_failed".into());

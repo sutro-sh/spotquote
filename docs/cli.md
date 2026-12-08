@@ -24,8 +24,9 @@ spotquote prices --gpu H100 --providers gcp --raw evidence.jsonl
 | `--limit` | Print only the N cheapest rows. |
 | `--format` | `table` (default), `json` or `csv`. |
 | `--raw` | Also save the raw provider events to a new JSONL file, as evidence. |
+| `--price-list-only` | Print every priced machine without checking that your account can launch it there. GCP rows are still checked. See Inventory below. |
 | `--gcp-project` | The project whose Compute Engine API lists where GCP machine types are offered. Defaults to the credential's project. User credentials from `gcloud auth application-default login` name no project unless you set a quota project, so pass this flag with them. |
-| `--azure-subscription` | The subscription used to list where Azure VM sizes are offered. Defaults to the Azure CLI's current subscription. |
+| `--azure-subscription` | The subscription used to list which Azure VM sizes you can use. Defaults to the Azure CLI's current subscription. |
 | `--azure-cli` | The Azure CLI that provides the token. Defaults to `az`. |
 
 The connection options (`--aws-profile`, `--gcp-credentials`,
@@ -49,19 +50,36 @@ Output:
 
 Inventory:
 
-- A row appears only where the cloud says it sells that machine in that region.
-  spotquote checks GCP's machine types per zone, Azure's VM sizes per region and
-  AWS's instance type offerings. Nebius quotes only what each project's region
-  offers.
-- `inventory_seen` (INVENTORY in the table) is true when spotquote saw the
-  cloud's list of machines it sells in that region and the machine was on it,
-  and false when it couldn't read that list (machines the list excludes are
-  dropped, so false never means "not sold there").
-- Your account can't read the list for AWS regions you haven't enabled, Azure
-  government and restricted-access regions, and GCP regions your project can't
-  see.
-- Your account's own limits don't hide rows: a VM size Azure blocks for your
-  subscription still appears. Quotas and free capacity aren't checked.
+By default, `prices` runs in usable-only mode. A row appears only if the cloud's own
+machine list, read with your credentials, says your account can launch that
+machine there. spotquote reads AWS's instance type offerings, Azure's Resource
+SKUs list and GCP's machine types per zone. Quotas and free capacity aren't
+checked.
+
+spotquote drops every other priced machine, and the `Excluded:` summary on
+stderr counts it by reason:
+
+- `not_sold_in_region`: spotquote read the region's machine list, and the
+  machine isn't on it.
+- `not_usable_by_account`: your account can't read the region's machine list,
+  or the list says your account can't use the machine there. This covers AWS
+  regions you haven't enabled, GCP regions your project can't see, Azure regions
+  where your subscription can use no VM size, and Azure sizes restricted for your
+  subscription in that region.
+
+If spotquote can't read a cloud's machine lists at all, `prices` fails and says
+how to fix it. This happens without an Azure login, without a permission listed
+in [Coverage and credentials](#coverage-and-credentials), or when no region's
+list is readable.
+
+With `--price-list-only`, spotquote reads no machine lists. It prints every
+machine the pricing APIs return, and needs only pricing credentials. This
+includes machines a cloud prices in regions where it doesn't sell them, and
+machines your account can't launch. GCP rows are still checked, as in usable
+mode, because their machine shapes come from GCP's machine type list. A line on
+stderr says so.
+
+Nebius has no modes. It quotes only what each project's region offers.
 
 Rows are printed only when every selected provider completed. If any provider
 fails, `prices` prints the failures on stderr and exits with code 2. Setup
@@ -96,9 +114,9 @@ Machines it prices:
 - **Nebius:** every GPU platform your projects can quote, by the model in its
   name. Today that is H100, H200, B200, B300, L40S and RTX PRO 6000
   (`gpu-rtx6000`).
-- A machine appears only where its cloud publishes a price and, where it can be
-  checked, offers it (see Inventory above). A model with no machines on a
-  cloud gives no rows there.
+- A machine appears only where its cloud publishes a price and, in usable-only mode,
+  your account can launch it (see Inventory above). A model with no machines on
+  a cloud gives no rows there.
 - A100 covers the 40 GB and 80 GB GPUs. H100 includes Azure's H100 NVL
   (`NC*_H100_v5`) and GCP's A3 Mega.
 - GCP sells A3 High below eight GPUs, A3 Ultra and A4 as spot only.
@@ -332,9 +350,9 @@ page. The data is still unnormalized:
 
 | Provider | Collected data | Authentication and boundaries |
 | --- | --- | --- |
-| AWS | Every row of each selected region's current AmazonEC2 retail CSV: on-demand, reserved, CPU/GPU, OS variants and ancillary SKUs. Current spot prices for all returned instance types and OS descriptions. Instance-type and availability-zone inventories. | AWS CLI v2 credential export (`aws configure export-credentials`), or `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. `--aws-profile` or `AWS_PROFILE` selects a profile. Requires `ec2:DescribeRegions`, `ec2:DescribeAvailabilityZones`, `ec2:DescribeInstanceTypes` and `ec2:DescribeSpotPriceHistory`. Named GPU selection also requires `ec2:DescribeInstanceTypeOfferings`. Retail files are public and default to all commercial regions. EC2 inventory and spot prices cover only account-enabled regions. The `coverage` event lists both sets. `--aws-regions` selects regions. China and GovCloud partitions are not implemented. |
-| Azure | All USD Virtual Machines retail API records: CPU/GPU, all returned OS and purchase models, including Spot/Low Priority, reservations, and savings-plan fields when provided. Pagination keeps full pages. `prices` also reads the Resource SKUs list of each region with a retail price. | The retail API is public and needs no credentials. For `prices`, a token from the Azure CLI (`az account get-access-token`) reads the Resource SKUs list, for `--azure-subscription` or the CLI's current subscription. Capacity, quotas and negotiated prices are not queried. |
-| GCP | Full USD Cloud Billing Catalog SKU pages for Compute Engine and Cloud TPU. Includes all returned purchase models, components, units, tiers, geography and effective-time metadata. Related network and storage SKUs in these services are kept too. `prices` also lists A2 and A3 machine types in every zone. | Application Default Credentials, or a service-account JSON file via `--gcp-credentials` or `GOOGLE_APPLICATION_CREDENTIALS`. The Cloud Billing API must be enabled for the credential's project. For `prices`, the Compute Engine API must be enabled in `--gcp-project` or the credential's project, with `compute.machineTypes.list`. Tokens refresh through `gcp_auth`. |
+| AWS | Every row of each selected region's current AmazonEC2 retail CSV: on-demand, reserved, CPU/GPU, OS variants and ancillary SKUs. Current spot prices for all returned instance types and OS descriptions. Instance-type and availability-zone inventories. | AWS CLI v2 credential export (`aws configure export-credentials`), or `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. `--aws-profile` or `AWS_PROFILE` selects a profile. Requires `ec2:DescribeRegions`, `ec2:DescribeAvailabilityZones`, `ec2:DescribeInstanceTypes` and `ec2:DescribeSpotPriceHistory`. Named GPU selection also requires `ec2:DescribeInstanceTypeOfferings`, except for `prices --price-list-only`. Retail files are public and default to all commercial regions. EC2 inventory and spot prices cover only account-enabled regions. The `coverage` event lists both sets. `--aws-regions` selects regions. China and GovCloud partitions are not implemented. |
+| Azure | All USD Virtual Machines retail API records: CPU/GPU, all returned OS and purchase models, including Spot/Low Priority, reservations, and savings-plan fields when provided. Pagination keeps full pages. `prices` also reads the Resource SKUs list of each region with a retail price, except with `--price-list-only`. | The retail API is public and needs no credentials. For `prices` without `--price-list-only`, a token from the Azure CLI (`az account get-access-token`) reads the Resource SKUs list, for `--azure-subscription` or the CLI's current subscription. Capacity, quotas and negotiated prices are not queried. |
+| GCP | Full USD Cloud Billing Catalog SKU pages for Compute Engine and Cloud TPU. Includes all returned purchase models, components, units, tiers, geography and effective-time metadata. Related network and storage SKUs in these services are kept too. `prices` also lists A and G family machine types in every zone. | Application Default Credentials, or a service-account JSON file via `--gcp-credentials` or `GOOGLE_APPLICATION_CREDENTIALS`. The Cloud Billing API must be enabled for the credential's project. For `prices`, the Compute Engine API must be enabled in `--gcp-project` or the credential's project, with `compute.machineTypes.list`. Tokens refresh through `gcp_auth`. |
 | Nebius | Public spot-price pages. Platform and preset inventories. On-demand and spot calculator quotes for every visible CPU/GPU preset in accessible projects. Each quote carries its raw request and response. | `NEBIUS_IAM_TOKEN`, or `nebius iam get-access-token`. Use `--nebius-cli /path/to/nebius` and `--nebius-profile` if needed. By default, `spotquote` lists accessible tenants and projects. `--nebius-projects` selects projects explicitly. Coverage is specific to the account and projects. It does not claim a global inventory of inaccessible regions or private offers. |
 
 Credentials and failures:

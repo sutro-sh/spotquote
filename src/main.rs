@@ -237,6 +237,12 @@ struct Prices {
     /// Also save the provider responses behind these prices to FILE, as JSON Lines.
     #[arg(long, value_name = "FILE")]
     raw: Option<PathBuf>,
+    /// Print every priced machine without checking that your account can launch it
+    /// there, so only pricing credentials are needed. This includes machines a cloud
+    /// prices in regions where it doesn't sell them. GCP rows are still checked: their
+    /// machine shapes come from GCP's machine type list.
+    #[arg(long)]
+    price_list_only: bool,
     /// GCP project whose Compute Engine API lists where machine types are offered
     /// [default: the credential's project].
     #[arg(long, value_name = "PROJECT", help_heading = "Cloud accounts")]
@@ -250,7 +256,7 @@ struct Prices {
     azure_cli: Option<String>,
 }
 
-/// Where `prices` checks which machines each cloud offers in each region.
+/// Where `prices` checks which machines the account can launch in each region.
 struct Inventory {
     gcp_project: Option<String>,
     azure_cli: String,
@@ -336,8 +342,10 @@ async fn run(cli: Cli) -> Result<bool> {
         eprintln!("Catalog: {}", std::path::absolute(&path)?.display());
         Box::new(file)
     };
-    let (outcomes, events) =
-        collect(connection, selection, args.gpu, output, capture, None).await?;
+    let (outcomes, events) = collect(
+        connection, selection, args.gpu, output, capture, None, false,
+    )
+    .await?;
     let complete = outcomes.iter().all(|o| o.status == "complete");
     if complete && let Some(path) = export_path {
         let dir =
@@ -372,6 +380,17 @@ async fn prices(args: Prices) -> Result<bool> {
         args.max_gpu_hour.is_none_or(|p| p > Decimal::ZERO),
         "--max-gpu-hour must be a positive USD price"
     );
+    if args.price_list_only
+        && args
+            .connection
+            .providers
+            .iter()
+            .any(|c| matches!(c, Cloud::Gcp))
+    {
+        eprintln!(
+            "GCP rows are always checked: their machine shapes come from GCP's machine type list."
+        );
+    }
     let selectors = if args.gpu.is_empty() {
         <GpuType as clap::ValueEnum>::value_variants()
             .iter()
@@ -414,6 +433,7 @@ async fn prices(args: Prices) -> Result<bool> {
         max_gpu_hour: args.max_gpu_hour,
         limit: args.limit,
         distinct_table_lines: args.format == prices::Format::Table,
+        price_list_only: args.price_list_only,
     };
     let started = chrono::Utc::now();
     let (outcomes, events) = collect(
@@ -423,6 +443,7 @@ async fn prices(args: Prices) -> Result<bool> {
         output,
         true,
         Some(inventory),
+        args.price_list_only,
     )
     .await?;
     let failed: Vec<_> = outcomes
@@ -454,7 +475,8 @@ async fn prices(args: Prices) -> Result<bool> {
 
 /// Collects one run with progress on stderr, streaming events to `output` and
 /// retaining them in memory only when `capture` is set. With `inventory`, GCP and
-/// Azure also list where each machine is offered.
+/// Azure also list where each machine is offered. With `price_list_only`, Azure
+/// and AWS list nothing; GCP still does, for its machine shapes.
 async fn collect(
     args: Connection,
     selection: Selection,
@@ -462,6 +484,7 @@ async fn collect(
     output: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     capture: bool,
     inventory: Option<Inventory>,
+    price_list_only: bool,
 ) -> Result<(Vec<Outcome>, Vec<Event>)> {
     let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -472,17 +495,20 @@ async fn collect(
                 profile: args.aws_profile.clone(),
                 regions: args.aws_regions.clone(),
                 market: spotquote::model::Market::Both,
+                price_list_only,
             }),
             Cloud::Azure => Arc::new(providers::azure::Azure {
-                inventory: inventory.as_ref().map(|i| providers::azure::Account {
-                    cli: i.azure_cli.clone(),
-                    subscription: i.azure_subscription.clone(),
-                    login_optional: false,
+                inventory: inventory.as_ref().filter(|_| !price_list_only).map(|i| {
+                    providers::azure::Account {
+                        cli: i.azure_cli.clone(),
+                        subscription: i.azure_subscription.clone(),
+                    }
                 }),
             }),
             Cloud::Gcp => Arc::new(providers::gcp::Gcp {
                 credentials: args.gcp_credentials.clone(),
                 inventory: inventory.is_some(),
+                machine_types: vec![],
                 project: inventory.as_ref().and_then(|i| i.gcp_project.clone()),
             }),
             Cloud::Nebius => Arc::new(providers::nebius::Nebius {

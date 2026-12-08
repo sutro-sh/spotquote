@@ -33,7 +33,10 @@ impl Fixture {
             "listen": "127.0.0.1:0",
             "database": root.join("catalog.db"),
             "clients": [{"token_file": root.join("token"), "scopes": ["tenant-a"]}],
-            "sources": [{"id": "azure-a", "scope": "tenant-a", "provider": "azure"}]
+            // `AzureFixture` collects retail prices only, as an Azure source
+            // without a login does.
+            "sources": [{"id": "azure-a", "scope": "tenant-a", "provider": "azure",
+                "price_list_only": true}]
         }))
         .unwrap();
         Self { root, config }
@@ -314,8 +317,40 @@ async fn source_changes_do_not_reuse_old_scopes_and_two_owners_are_rejected() {
     .await
     .unwrap();
     drop(state);
+    // A generation collected in the other inventory mode is not restored.
+    fixture.config.sources[0].price_list_only = false;
+    let state = State::open(&fixture.config).await.unwrap();
+    assert!(state.snapshots.read().await.is_empty());
+    drop(state);
+    fixture.config.sources[0].price_list_only = true;
+    let state = State::open(&fixture.config).await.unwrap();
+    assert!(!state.snapshots.read().await.is_empty());
+    drop(state);
     fixture.config.sources[0].regions = vec!["westus".into()];
     let state = State::open(&fixture.config).await.unwrap();
+    assert!(state.snapshots.read().await.is_empty());
+}
+#[tokio::test]
+async fn usable_azure_without_a_login_fails_and_says_how_to_fix_it() {
+    let mut fixture = Fixture::new();
+    let missing = fixture.root.join("no-az").display().to_string();
+    let source = &mut fixture.config.sources[0];
+    source.price_list_only = false;
+    source.credential_helper = Some(missing);
+    let state = State::open(&fixture.config).await.unwrap();
+    let source = &fixture.config.sources[0];
+    // The login is read before any price, so this makes no network call.
+    let error = service::refresh(&state, source, source.provider())
+        .await
+        .unwrap_err();
+    let fix = error
+        .downcast_ref::<spotquote::InventoryUnreadable>()
+        .unwrap()
+        .to_string();
+    assert!(
+        fix.contains("az login") && fix.contains("price_list_only"),
+        "{fix}"
+    );
     assert!(state.snapshots.read().await.is_empty());
 }
 #[tokio::test]
@@ -536,7 +571,13 @@ fn customer_aws_offerings_get_whole_vm_quotes_for_the_requested_gpu_counts() {
         .to_string()
     });
     let page = raw_event("aws", "retail_product_page", json!({"PriceList": products}));
-    let data = service::offering::build(&source, &[page], Utc::now()).unwrap();
+    let offered = raw_event(
+        "aws",
+        "instance_type_offering_page",
+        json!({"xml": "<r><item><instanceType>g5.2xlarge</instanceType></item>\
+            <item><instanceType>g6.4xlarge</instanceType></item></r>"}),
+    );
+    let data = service::offering::build(&source, &[page, offered], Utc::now()).unwrap();
     assert_eq!(data.offerings.len(), 2);
     for (offer, (machine, model)) in data
         .offerings
@@ -550,9 +591,11 @@ fn customer_aws_offerings_get_whole_vm_quotes_for_the_requested_gpu_counts() {
     }
 }
 #[test]
-fn serve_drops_machines_a_region_does_not_sell_and_keeps_unread_regions_unseen() {
-    let source = serde_json::from_value(json!({"provider": "aws", "id": "aws", "scope": "s",
-        "market": "on_demand", "types": ["H100:8"], "regions": ["listed", "missing", "unread"]}))
+fn usable_sources_count_what_they_drop_and_fail_when_no_list_is_readable() {
+    let mut source: service::config::Source = serde_json::from_value(
+        json!({"provider": "aws", "id": "aws", "scope": "s", "market": "on_demand",
+        "types": ["H100:8"], "regions": ["listed", "missing", "unread"]}),
+    )
     .unwrap();
     let product = |region: &str| {
         json!({
@@ -585,13 +628,35 @@ fn serve_drops_machines_a_region_does_not_sell_and_keeps_unread_regions_unseen()
         // The region's list was read and doesn't include the machine.
         offerings("missing", "p5.4xlarge"),
     ];
+    let regions = |data: &service::offering::Normalized| {
+        data.offerings
+            .iter()
+            .map(|o| o.key.region.clone())
+            .collect::<Vec<_>>()
+    };
     let data = service::offering::build(&source, &events, Utc::now()).unwrap();
-    let seen: Vec<_> = data
-        .offerings
-        .iter()
-        .map(|o| (o.key.region.as_str(), o.inventory_seen))
-        .collect();
-    assert_eq!(seen, [("listed", true), ("unread", false)]);
+    assert_eq!(regions(&data), ["listed"]);
+    assert_eq!(
+        data.excluded,
+        [
+            ("not_sold_in_region".into(), 1),
+            ("not_usable_by_account".into(), 1)
+        ]
+        .into()
+    );
+    // Without any readable list, nothing could be confirmed: the collection
+    // fails and says how to fix it.
+    let error = service::offering::build(&source, &events[..1], Utc::now()).unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<spotquote::InventoryUnreadable>()
+            .is_some_and(|e| e.to_string().contains("price-list mode")),
+        "{error}"
+    );
+    // Price-list mode needs no list and serves every priced row.
+    source.price_list_only = true;
+    let data = service::offering::build(&source, &events[..1], Utc::now()).unwrap();
+    assert_eq!(regions(&data), ["listed", "missing", "unread"]);
     assert!(data.excluded.is_empty(), "{:?}", data.excluded);
 }
 #[test]
@@ -674,6 +739,35 @@ fn gcp_requires_every_approved_component_including_local_storage() {
     let event = raw_event("gcp", "sku_page", json!({"skus":components}));
     let data = service::offering::build(&source, std::slice::from_ref(&event), Utc::now()).unwrap();
     assert_eq!(data.offerings[0].usd_per_hour.to_string(), "5.600");
+    // In usable-only mode, GCP's machine list is checked for each listed zone.
+    let mut usable = source.clone();
+    usable.price_list_only = false;
+    usable.gcp_machines[0].zones = ["region-a", "region-b", "region-c"]
+        .map(String::from)
+        .into();
+    let listing = raw_event(
+        "gcp",
+        "machine_type_page",
+        json!({"items": {
+            "zones/region-a": {"machineTypes": [{"name": "a3-highgpu-1g"}]},
+            // region-b doesn't list the machine, and the project can't see region-c.
+            "zones/region-b": {"warning": {"code": "NO_RESULTS_ON_PAGE"}}}}),
+    );
+    let data = service::offering::build(&usable, &[event.clone(), listing], Utc::now()).unwrap();
+    let zones: Vec<_> = data
+        .offerings
+        .iter()
+        .map(|o| o.key.zone.as_deref())
+        .collect();
+    assert_eq!(zones, [Some("region-a")]);
+    assert_eq!(
+        data.excluded,
+        [
+            ("not_sold_in_region".into(), 1),
+            ("not_usable_by_account".into(), 1)
+        ]
+        .into()
+    );
     let mut incomplete = event;
     incomplete.data["skus"].as_array_mut().unwrap().pop();
     assert!(
@@ -728,9 +822,9 @@ async fn a_gcp_source_without_machines_quotes_each_zone_without_components() {
     let zones: Vec<_> = data
         .offerings
         .iter()
-        .map(|o| (o.key.zone.as_deref(), o.inventory_seen))
+        .map(|o| o.key.zone.as_deref())
         .collect();
-    assert_eq!(zones, [(Some("region-a"), true), (Some("region-b"), true)]);
+    assert_eq!(zones, [Some("region-a"), Some("region-b")]);
     let state = State::open(&fixture.config).await.unwrap();
     let offerings = data.offerings.iter().map(|o| json!(o)).collect();
     install(&state, snapshot("gcp", offerings)).await;
@@ -1166,6 +1260,19 @@ fn existing_gcp_and_aws_sources_keep_their_published_generations() {
             "c674182b621c9ba0dc78269070c2b160de9829338ddf27e0b109b6b8949cf21f"
         ]
     );
+}
+
+#[test]
+fn price_list_mode_needs_gcp_machines_and_does_not_apply_to_nebius() {
+    for source in [
+        json!({"id": "g", "scope": "s", "provider": "gcp", "price_list_only": true}),
+        json!({"id": "n", "scope": "s", "provider": "nebius", "projects": ["p"],
+            "price_list_only": true}),
+    ] {
+        assert!(parse_config(json!([source])).validate().is_err());
+    }
+    let azure = json!([{"id": "a", "scope": "s", "provider": "azure", "price_list_only": true}]);
+    assert!(parse_config(azure).validate().is_ok());
 }
 
 #[test]

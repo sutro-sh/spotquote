@@ -73,11 +73,6 @@ pub struct Offering {
     pub gpu_model: String,
     pub zone_id: Option<String>,
     pub usd_per_hour: Decimal,
-    /// spotquote saw the cloud's list of machines it sells in this region, and
-    /// this machine was on it. False when it couldn't read that list. Generations
-    /// published before the check existed read as false.
-    #[serde(default)]
-    pub inventory_seen: bool,
     pub observed_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub source: String,
@@ -121,8 +116,13 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
         .collect::<Result<Vec<gpu::GpuSelector>, _>>()
         .map_err(anyhow::Error::msg)?;
     // A GCP source without `gcp_machines` prices what the inventory lists, as
-    // `prices` does.
+    // `prices` does. It has no price-list mode.
     let derived = if source.provider == "gcp" && source.gcp_machines.is_empty() {
+        ensure!(
+            !source.price_list_only,
+            "a GCP source without gcp_machines has no price-list mode: GCP's price list has no \
+             machine shapes"
+        );
         let spot = match source.market {
             Market::Both => None,
             Market::Spot => Some(true),
@@ -138,9 +138,14 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
     } else {
         vec![]
     };
-    // As in `prices`: a machine the cloud's inventory leaves out of a region it
-    // lists is dropped; one in a region the account can't read is kept, unseen.
-    let inventory = crate::prices::inventory(&source.provider, events)?;
+    // In usable-only mode, a machine is kept only where the cloud's machine list, read
+    // with the source's account, says the account can launch it. The rest are
+    // counted by reason. GCP's list goes by zone.
+    let inventory = if source.price_list_only {
+        None
+    } else {
+        crate::prices::inventory(&source.provider, events)?
+    };
     let mut add = |key: Key,
                    model: String,
                    price: Option<Decimal>,
@@ -162,12 +167,17 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
                 .or_default() += 1;
             return;
         };
-        let Some(inventory_seen) = inventory
-            .as_ref()
-            .map_or(Some(true), |i| i.seen(&key.machine_type, &key.region))
-        else {
-            return;
+        let place = match (key.provider.as_str(), &key.zone) {
+            ("gcp", Some(zone)) => zone,
+            _ => &key.region,
         };
+        if let Some(reason) = inventory
+            .as_ref()
+            .and_then(|i| i.check(&key.machine_type, place))
+        {
+            *result.excluded.entry(reason.into()).or_default() += 1;
+            return;
+        }
         let included = if !key.gcp_price_components.is_empty() {
             key.gcp_price_components
                 .iter()
@@ -181,7 +191,6 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
             gpu_model: model,
             zone_id,
             usd_per_hour: price,
-            inventory_seen,
             observed_at: observed,
             expires_at: observed + chrono::Duration::seconds(source.max_age_seconds as i64),
             source: source.id.clone(),
@@ -301,19 +310,14 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
         }
         "gcp" => {
             // Prices are regional. A derived machine gets a key for each zone that
-            // lists it, or one without a zone where the region can't be seen.
+            // lists it.
             for offer in derived {
-                let zones: Vec<Option<String>> = if offer.zones.is_empty() {
-                    vec![None]
-                } else {
-                    offer.zones.iter().map(|z| Some((*z).into())).collect()
-                };
-                for zone in zones {
+                for zone in offer.zones {
                     add(
                         Key {
                             provider: "gcp".into(),
                             region: offer.region.into(),
-                            zone,
+                            zone: Some(zone.into()),
                             machine_type: offer.machine_type.into(),
                             gpu_count: offer.gpu_count,
                             spot: offer.spot,
@@ -350,6 +354,9 @@ pub fn build(source: &Source, events: &[Event], started: DateTime<Utc>) -> Resul
             }
         }
         _ => unreachable!("validated provider"),
+    }
+    if let Some(inventory) = &inventory {
+        inventory.ensure_readable(&source.provider, &result.excluded)?;
     }
     Ok(result)
 }

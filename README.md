@@ -76,7 +76,7 @@ spotquote prices --gpu H100:1 --format json
 
 Each JSON row has `provider`, `region`, `zone`, `zone_id`, `project_id`,
 `machine_type`, `gpu_model`, `gpu_count`, `spot`, `usd_per_hour`,
-`usd_per_gpu_hour`, `inventory_seen`, `observed_at` and `excludes`.
+`usd_per_gpu_hour`, `observed_at` and `excludes`.
 
 ## Commands
 
@@ -147,9 +147,10 @@ second. A 100-key lookup took 2.2 ms at the median.
   same physical zone in every account.
 - GCP machines are priced whole, from the billing catalog's CPU, memory, GPU and
   bundled Local SSD rates.
-- A machine is listed only where the cloud's own inventory says it sells it in
-  that region. If your account can't read that inventory, the row stays with
-  `inventory_seen: false`.
+- A machine is listed only where the cloud's own inventory, read with your
+  credentials, says your account can launch it in that region. Price-list mode
+  (`--price-list-only`) skips that check, except on GCP, and lists every priced
+  machine.
 - A missing or ambiguous price is dropped and counted, never shown as zero.
 
 Prices come straight from the AWS Price List API and EC2 spot price history, the

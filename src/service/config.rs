@@ -42,15 +42,20 @@ pub struct Source {
     pub credential_helper: Option<String>,
     #[serde(default)]
     pub gcp_machines: Vec<GcpMachine>,
-    /// The project whose Compute Engine API lists GCP machine types for a source
-    /// without `gcp_machines` [default: the credential's]. Omitted from the
-    /// fingerprint when unset.
+    /// The project whose Compute Engine API lists GCP machine types
+    /// [default: the credential's]. Omitted from the fingerprint when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_project: Option<String>,
     // Omitted from the fingerprint at its default, so existing sources keep
     // their published generations.
     #[serde(default, skip_serializing_if = "both_markets")]
     pub market: Market,
+    /// Serve every priced machine without reading which ones the account can
+    /// launch where, so only pricing credentials are needed. In the fingerprint
+    /// only when true: existing sources keep their generations, and a generation
+    /// is never restored for a source in the other mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub price_list_only: bool,
 }
 /// The `refresh_seconds`, `max_age_seconds` and `deadline_seconds` of a source
 /// that omits them. Azure's retail API throttles, so Azure gets a longer
@@ -164,6 +169,18 @@ impl Config {
                 source.gcp_project.is_none() || source.provider == "gcp",
                 "gcp_project applies only to GCP sources"
             );
+            ensure!(
+                !source.price_list_only || source.provider != "nebius",
+                "price_list_only does not apply to Nebius, which quotes only what each \
+                 project's region offers"
+            );
+            ensure!(
+                !source.price_list_only
+                    || source.provider != "gcp"
+                    || !source.gcp_machines.is_empty(),
+                "a GCP source with price_list_only needs gcp_machines: GCP's price list has \
+                 no machine shapes"
+            );
         }
         for client in &self.clients {
             ensure!(!client.scopes.is_empty(), "client must have scopes");
@@ -250,23 +267,28 @@ impl Source {
                 profile: self.profile.clone(),
                 regions: self.regions.clone(),
                 market: self.market,
+                price_list_only: self.price_list_only,
             }),
-            // Retail prices need no credentials. With an Azure CLI login, the
-            // Resource SKUs list also shows where each priced size is sold.
+            // Retail prices need no credentials. In usable-only mode, an Azure CLI
+            // login reads the Resource SKUs list.
             "azure" => Arc::new(providers::azure::Azure {
-                inventory: Some(providers::azure::Account {
+                inventory: (!self.price_list_only).then(|| providers::azure::Account {
                     cli: self
                         .credential_helper
                         .clone()
                         .unwrap_or_else(|| "az".into()),
                     subscription: None,
-                    login_optional: true,
                 }),
             }),
             // Without `gcp_machines`, the machines come from the inventory.
             "gcp" => Arc::new(providers::gcp::Gcp {
                 credentials: self.credentials.clone(),
-                inventory: self.gcp_machines.is_empty(),
+                inventory: !self.price_list_only,
+                machine_types: self
+                    .gcp_machines
+                    .iter()
+                    .map(|m| m.machine_type.clone())
+                    .collect(),
                 project: self.gcp_project.clone(),
             }),
             "nebius" => Arc::new(providers::nebius::Nebius {

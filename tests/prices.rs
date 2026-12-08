@@ -40,6 +40,7 @@ fn query(selectors: &[&str]) -> Query {
         max_gpu_hour: None,
         limit: None,
         distinct_table_lines: false,
+        price_list_only: false,
     }
 }
 fn started() -> chrono::DateTime<chrono::Utc> {
@@ -168,6 +169,13 @@ fn each_cloud_names_its_gpu_models_and_whole_gpus_only() {
                 // A fraction of an L4; AWS lists it with zero whole GPUs.
                 aws("g6f.large", "0.2"),
                 aws("g5.xlarge", "1.006")]}),
+        ),
+        event(
+            "aws",
+            "instance_type_offering_page",
+            json!({"xml":"<r><item><instanceType>g6e.12xlarge</instanceType></item>\
+                <item><instanceType>g6f.large</instanceType></item>\
+                <item><instanceType>g5.xlarge</instanceType></item></r>"}),
         ),
         event(
             "azure",
@@ -304,8 +312,8 @@ fn gcp_a3_sums_cpu_ram_gpu_and_bundled_local_ssd() {
     );
     dws["skuId"] = json!("dws");
     dws["serviceRegions"] = json!(["dws-only-region"]);
-    // Priced in three regions, but the project's inventory lists the machine only
-    // in "region", lists "elsewhere" without it, and cannot see "hidden".
+    // Priced in three regions, but the project's machine list includes the machine
+    // only in "region", shows "elsewhere" without it, and cannot see "hidden".
     // GCP bills Local SSD as storage per GiB-month.
     let mut local_ssd = component(
         "LocalSSD",
@@ -342,26 +350,39 @@ fn gcp_a3_sums_cpu_ram_gpu_and_bundled_local_ssd() {
         ),
     ];
     finish(&mut events);
-    let result = prices::build(&events, &query(&["H100:8"]), started()).unwrap();
-    let row = |region: &str, seen: bool| {
-        json!({
-            "provider":"gcp","region":region,"zone":null,"zone_id":null,"project_id":null,
+    let mut q = query(&["H100:8"]);
+    let result = prices::build(&events, &q, started()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&result.rows).unwrap(),
+        json!([{
+            "provider":"gcp","region":"region","zone":null,"zone_id":null,"project_id":null,
             "machine_type":"a3-highgpu-8g","gpu_model":"H100","gpu_count":8,"spot":true,
             // 208 vCPU x 0.01 + 1872 GiB x 0.001 + 8 GPU x 2
             // + 6000 GiB Local SSD x 0.073 per month / 730 hours
             "usd_per_hour":"20.552","usd_per_gpu_hour":"2.569",
-            "inventory_seen":seen,
             "observed_at":"2026-11-10T23:30:00Z",
             "excludes":["additional_disks","network","ip_addresses"]
-        })
-    };
-    assert_eq!(
-        serde_json::to_value(&result.rows).unwrap(),
-        json!([row("hidden", false), row("region", true)])
+        }])
     );
     // GCP has no on-demand or regular spot rate for the other combinations,
     // so they are not offered rather than missing a price.
-    assert!(result.excluded.is_empty(), "{:?}", result.excluded);
+    assert_eq!(
+        result.excluded,
+        [
+            ("gcp not_sold_in_region".into(), 1),
+            ("gcp not_usable_by_account".into(), 1),
+        ]
+        .into()
+    );
+    // GCP's machine shapes come from its machine list, so price-list mode still
+    // checks GCP rows.
+    q.price_list_only = true;
+    let checked = prices::build(&events, &q, started()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&checked.rows).unwrap(),
+        serde_json::to_value(&result.rows).unwrap()
+    );
+    assert_eq!(checked.excluded, result.excluded);
 }
 
 #[test]
@@ -592,7 +613,7 @@ fn incomplete_run_is_an_error_not_rows() {
 }
 
 #[test]
-fn rows_need_the_cloud_to_offer_the_machine_where_it_can_be_checked() {
+fn usable_rows_need_the_account_to_launch_the_machine_there_and_price_list_rows_do_not() {
     let on_demand = |region: &str, instance: &str| {
         Value::String(
             json!({
@@ -615,11 +636,10 @@ fn rows_need_the_cloud_to_offer_the_machine_where_it_can_be_checked() {
             region,
         )
     };
-    // A size restricted for this subscription is still offered; another
-    // subscription may be allowed to use it.
+    // Azure sells the size in eastus, but not to this subscription.
     let mut restricted = azure_skus("eastus", &["Standard_ND96isr_H100_v5"], 900);
     restricted.data["value"][0]["restrictions"] =
-        json!([{"type":"Location","reasonCode":"NotAvailableForSubscription"}]);
+        json!([{"type":"Location","values":["eastus"],"reasonCode":"NotAvailableForSubscription"}]);
     let mut events = vec![
         event("aws", "provider_started", json!({})),
         event("azure", "provider_started", json!({})),
@@ -644,36 +664,59 @@ fn rows_need_the_cloud_to_offer_the_machine_where_it_can_be_checked() {
             "azure",
             "retail_page",
             json!({"Items":[
+                azure_in("centralus", "Standard_ND96isr_H100_v5", false, 98.32),
                 azure_in("eastus", "Standard_ND96isr_H100_v5", false, 98.32),
                 azure_in("westus", "Standard_ND96isr_H100_v5", false, 98.32),
-                azure_in("sovereign", "Standard_ND96isr_H100_v5", false, 98.32),
-                azure_in("locked", "Standard_ND96isr_H100_v5", false, 98.32)]}),
+                azure_in("sovereign", "Standard_ND96isr_H100_v5", false, 98.32)]}),
         ),
+        azure_skus("centralus", &["Standard_ND96isr_H100_v5"], 900),
         restricted,
         azure_skus("westus", &[], 900),
+        // The subscription can use no VM size in "sovereign", so its list can't
+        // show what the account may launch there.
         azure_skus("sovereign", &[], 0),
-        // Every VM size in "locked" is restricted for this subscription, so its
-        // list can't show that the size is missing there.
-        azure_skus("locked", &[], 0),
     ];
     finish(&mut events);
-    let result = prices::build(&events, &query(&["H100:8"]), started()).unwrap();
-    let mut seen: Vec<_> = result
-        .rows
-        .iter()
-        .map(|r| (r.provider.as_str(), r.region.as_str(), r.inventory_seen))
-        .collect();
-    seen.sort();
+    let regions = |q: &Query| {
+        let mut rows: Vec<_> = prices::build(&events, q, started())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| format!("{} {}", r.provider, r.region))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut q = query(&["H100:8"]);
+    assert_eq!(regions(&q), ["aws us-test-1", "azure centralus"]);
     assert_eq!(
-        seen,
+        prices::build(&events, &q, started()).unwrap().excluded,
         [
-            ("aws", "us-optin-1", false),
-            ("aws", "us-test-1", true),
-            ("azure", "eastus", true),
-            ("azure", "locked", false),
-            ("azure", "sovereign", false),
+            ("aws not_sold_in_region".into(), 1),
+            ("aws not_usable_by_account".into(), 1),
+            ("azure not_sold_in_region".into(), 1),
+            ("azure not_usable_by_account".into(), 2),
+        ]
+        .into()
+    );
+    // Price-list mode returns every priced row, unchecked.
+    q.price_list_only = true;
+    assert_eq!(
+        regions(&q),
+        [
+            "aws us-optin-1",
+            "aws us-test-1",
+            "aws us-test-2",
+            "azure centralus",
+            "azure eastus",
+            "azure sovereign",
+            "azure westus",
         ]
     );
-    // A machine the cloud does not sell in a region is not an excluded price.
-    assert!(result.excluded.is_empty(), "{:?}", result.excluded);
+    assert!(
+        prices::build(&events, &q, started())
+            .unwrap()
+            .excluded
+            .is_empty()
+    );
 }

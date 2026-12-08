@@ -1,4 +1,4 @@
-use crate::{Context, Provider, model::Market};
+use crate::{Context, InventoryUnreadable, Provider, model::Market};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
@@ -20,6 +20,9 @@ pub struct Aws {
     /// Spot prices come only from EC2 and on-demand prices only from retail
     /// pricing, so a single-market collection skips the other half.
     pub market: Market,
+    /// Read no instance type offerings (price-list mode). Spot prices are then
+    /// asked for every instance type of the selected GPUs.
+    pub price_list_only: bool,
 }
 
 #[async_trait]
@@ -141,6 +144,12 @@ impl Provider for Aws {
                         // where each instance type is sold.
                         let mut gpu_types = if ctx.types.is_empty() {
                             Vec::new()
+                        } else if self.price_list_only {
+                            // Instance types; the family wildcards have no dot.
+                            crate::gpu::aws_selector_values(&ctx.gpu_selectors)
+                                .into_iter()
+                                .filter(|value| value.contains('.'))
+                                .collect()
                         } else {
                             selected_inventory(
                                 &ctx,
@@ -299,7 +308,14 @@ async fn selected_inventory(
             args,
             url,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            InventoryUnreadable(format!(
+                "AWS DescribeInstanceTypeOfferings failed in {region}: {error}. Usable-only mode \
+                 needs ec2:DescribeInstanceTypeOfferings; grant it, or use price-list mode \
+                 (--price-list-only, or price_list_only on a serve source)."
+            ))
+        })?;
         offered.extend(xml_values(&xml, "instanceType")?);
         cursor = xml_values(&xml, "nextToken")?
             .into_iter()
