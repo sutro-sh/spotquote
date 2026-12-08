@@ -67,6 +67,22 @@ pub struct Key {
     #[serde(default)]
     pub gcp_price_components: Vec<Component>,
 }
+/// A key as `/v1/quotes` receives it. The machine type already fixes the GPU
+/// count, so `gpu_count` is optional; when sent, it must match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lookup {
+    pub provider: String,
+    pub region: String,
+    pub zone: Option<String>,
+    pub machine_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u32>,
+    pub spot: bool,
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub gcp_price_components: Vec<Component>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Offering {
     pub key: Key,
@@ -80,7 +96,7 @@ pub struct Offering {
     pub excluded: Vec<String>,
 }
 impl Offering {
-    pub fn matches(&self, key: &Key) -> bool {
+    pub fn matches(&self, key: &Lookup) -> bool {
         let own = &self.key;
         let zone = own.zone == key.zone
             || (key.zone.is_some() && key.zone == self.zone_id)
@@ -91,7 +107,7 @@ impl Offering {
         own.provider == key.provider
             && own.region == key.region
             && own.machine_type == key.machine_type
-            && own.gpu_count == key.gpu_count
+            && key.gpu_count.is_none_or(|count| count == own.gpu_count)
             && own.spot == key.spot
             && own.gcp_price_components == key.gcp_price_components
             && zone

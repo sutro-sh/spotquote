@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spotquote"
-version = "0.1.0"
+version = "0.1.1"
 description = "Python client for spotquote, which serves spot prices for GPUs from AWS, GCP, Azure, and Nebius."
 license = "Apache-2.0"
 license-files = ["LICENSE"]

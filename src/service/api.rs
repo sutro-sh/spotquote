@@ -1,6 +1,6 @@
 use super::{
     Published, State,
-    offering::{Key, Offering},
+    offering::{Component, Lookup, Offering},
 };
 use axum::{
     Json, Router,
@@ -216,7 +216,7 @@ async fn offerings(
 #[serde(deny_unknown_fields)]
 struct QuoteRequest {
     scope: String,
-    offerings: Vec<Key>,
+    offerings: Vec<Lookup>,
 }
 #[derive(Serialize)]
 struct Quotes<'a> {
@@ -226,17 +226,18 @@ struct Quotes<'a> {
 }
 #[derive(Serialize)]
 struct QuoteResult<'a> {
-    request: &'a Key,
+    request: &'a Lookup,
     quote: Option<Quote<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_id: Option<&'a str>,
     unavailable_reason: Option<&'static str>,
 }
 /// An offering as quoted: its key is the requested one, which can name the
-/// zone or project differently from the stored key.
+/// zone or project differently from the stored key, with the offering's GPU
+/// count.
 #[derive(Serialize)]
 struct Quote<'a> {
-    key: &'a Key,
+    key: QuotedKey<'a>,
     gpu_model: &'a str,
     zone_id: &'a Option<String>,
     usd_per_hour: &'a Decimal,
@@ -246,8 +247,40 @@ struct Quote<'a> {
     included: &'a [String],
     excluded: &'a [String],
 }
+#[derive(Serialize)]
+struct QuotedKey<'a> {
+    provider: &'a str,
+    region: &'a str,
+    zone: &'a Option<String>,
+    machine_type: &'a str,
+    gpu_count: u32,
+    spot: bool,
+    project_id: &'a Option<String>,
+    gcp_price_components: &'a [Component],
+}
 impl<'a> Quote<'a> {
-    fn new(key: &'a Key, offering: &'a Offering) -> Self {
+    fn new(lookup: &'a Lookup, offering: &'a Offering) -> Self {
+        // Exhaustive, so a new key field cannot be left out of quotes.
+        let Lookup {
+            provider,
+            region,
+            zone,
+            machine_type,
+            gpu_count: _,
+            spot,
+            project_id,
+            gcp_price_components,
+        } = lookup;
+        let key = QuotedKey {
+            provider,
+            region,
+            zone,
+            machine_type,
+            gpu_count: offering.key.gpu_count,
+            spot: *spot,
+            project_id,
+            gcp_price_components,
+        };
         // Exhaustive, so a new offering field cannot be left out of quotes.
         let Offering {
             key: _,

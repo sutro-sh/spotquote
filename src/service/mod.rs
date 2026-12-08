@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, ensure};
 pub use api::router;
 use chrono::{DateTime, Utc};
 use config::{Config, Source};
-use offering::{Key, Normalized, Offering};
+use offering::{Lookup, Normalized, Offering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::future::IntoFuture;
@@ -45,31 +45,35 @@ pub struct Published {
 /// borrows them, so a lookup allocates nothing; a collision only adds a
 /// candidate that `matches` rejects.
 type ExactKey = u64;
-fn exact(key: &Key) -> ExactKey {
+fn exact(provider: &str, region: &str, machine_type: &str, spot: bool) -> ExactKey {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        &key.provider,
-        &key.region,
-        &key.machine_type,
-        key.gpu_count,
-        key.spot,
-    ))
+    BuildHasherDefault::<DefaultHasher>::default().hash_one((provider, region, machine_type, spot))
 }
 impl Published {
     pub fn new(snapshot: Snapshot) -> Self {
         let mut index: HashMap<_, Vec<_>> = HashMap::new();
         for (position, offering) in snapshot.data.offerings.iter().enumerate() {
             index
-                .entry(exact(&offering.key))
+                .entry(exact(
+                    &offering.key.provider,
+                    &offering.key.region,
+                    &offering.key.machine_type,
+                    offering.key.spot,
+                ))
                 .or_default()
                 .push(position);
         }
         Self { snapshot, index }
     }
     /// The offerings that can match `key`. Callers still apply `matches`.
-    fn candidates(&self, key: &Key) -> impl Iterator<Item = &Offering> {
+    fn candidates(&self, key: &Lookup) -> impl Iterator<Item = &Offering> {
         self.index
-            .get(&exact(key))
+            .get(&exact(
+                &key.provider,
+                &key.region,
+                &key.machine_type,
+                key.spot,
+            ))
             .into_iter()
             .flatten()
             .map(|&position| &self.snapshot.data.offerings[position])

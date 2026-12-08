@@ -368,8 +368,10 @@ A 5,000-key quote response shrinks about tenfold.
   600 bytes.
 - Each result echoes its key. It has either a fresh quote or a reason:
   `not_found`, `stale` or `ambiguous`.
-- A key contains provider, region, zone, machine_type, GPU count, spot flag,
-  project ID, and the GCP component list when applicable.
+- A key contains provider, region, zone, machine_type, spot flag, project ID,
+  and the GCP component list when applicable. `gpu_count` is optional, because
+  the machine type fixes it; a key that sends it must match. Each quote's key
+  carries the offering's GPU count.
 - A GCP key's zone and `gcp_price_components` must equal the offering's.
   Offerings from `gcp_machines` list their components. Other GCP offerings list
   none, so quote them with an empty list or leave the field out.

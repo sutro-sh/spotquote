@@ -1,6 +1,6 @@
 [package]
 name = "spotquote"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.93"
 description = "Serve spot prices for GPUs from AWS, GCP, Azure, and Nebius, with an emphasis on freshness and performance."

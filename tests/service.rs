@@ -926,6 +926,14 @@ fn offering(key: Value, zone_id: Option<&str>, price: &str, lifetime_seconds: i6
         "excluded": []
     })
 }
+fn without_gpu_count(mut key: Value) -> Value {
+    key.as_object_mut().unwrap().remove("gpu_count");
+    key
+}
+fn with_gpu_count(mut key: Value, count: u32) -> Value {
+    key["gpu_count"] = json!(count);
+    key
+}
 #[tokio::test]
 async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
     let fixture = Fixture::new();
@@ -994,6 +1002,16 @@ async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
         (nebius("p2"), Err("not_found")),
         (azure("dup", None), Err("ambiguous")),
         (azure("old", None), Err("stale")),
+        // The machine type fixes the GPU count, so a key can leave it out. A key
+        // that sends one must match it.
+        (
+            without_gpu_count(aws(Some("us-east-2a"), true)),
+            Ok(("aws-x", "1.0")),
+        ),
+        (
+            with_gpu_count(aws(Some("us-east-2a"), true), 4),
+            Err("not_found"),
+        ),
     ];
     let (status, response) = request(
         &state,
@@ -1022,7 +1040,7 @@ async fn quotes_resolve_exact_keys_across_a_scopes_snapshots() {
                     })
                     .unwrap();
                 let mut quote = serde_json::to_value(stored).unwrap();
-                quote["key"] = key.clone();
+                quote["key"] = with_gpu_count(key.clone(), stored.key.gpu_count);
                 json!({"request": key, "quote": quote,
                     "snapshot_id": format!("{source}-generation"), "unavailable_reason": null})
             }
